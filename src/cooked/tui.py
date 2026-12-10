@@ -1,0 +1,379 @@
+"""Interactive SOC Minimalist curses TUI for cooked."""
+
+from __future__ import annotations
+
+import curses
+import os
+from typing import Any
+
+from cooked.engine import (
+    Finding,
+    ScanReport,
+    copy_to_clipboard,
+    export_markdown,
+    run_scan,
+)
+
+# Color pair IDs
+CP_GREEN = 1
+CP_YELLOW = 2
+CP_RED = 3
+CP_CYAN = 4
+CP_DIM = 5
+
+
+def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
+    """Write text safely without ever raising curses.error on small/resized terminals."""
+    max_y, max_x = win.getmaxyx()
+    if y < 0 or y >= max_y or x < 0 or x >= max_x:
+        return
+    avail = max_x - x
+    if y == max_y - 1:
+        avail -= 1  # avoid bottom-right cell scroll error
+    if avail <= 0:
+        return
+    clipped = text[:avail]
+    try:
+        win.addstr(y, x, clipped, attr)
+    except curses.error:
+        pass
+
+
+def _clip(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text.ljust(width)
+    if width == 1:
+        return text[:1]
+    return text[: width - 1] + "…"
+
+
+def _init_colors() -> None:
+    if not curses.has_colors():
+        return
+    curses.start_color()
+    try:
+        curses.use_default_colors()
+        bg = -1
+    except curses.error:
+        bg = curses.COLOR_BLACK
+    curses.init_pair(CP_GREEN, curses.COLOR_GREEN, bg)
+    curses.init_pair(CP_YELLOW, curses.COLOR_YELLOW, bg)
+    curses.init_pair(CP_RED, curses.COLOR_RED, bg)
+    curses.init_pair(CP_CYAN, curses.COLOR_CYAN, bg)
+    curses.init_pair(CP_DIM, curses.COLOR_WHITE, bg)
+
+
+def _verdict_attr(verdict: str) -> int:
+    if verdict == "CHILL":
+        return curses.color_pair(CP_GREEN) | curses.A_BOLD
+    if verdict == "WARM":
+        return curses.color_pair(CP_YELLOW) | curses.A_BOLD
+    return curses.color_pair(CP_RED) | curses.A_BOLD
+
+
+def _sev_attr(sev: str, has_kev: bool) -> int:
+    if has_kev or sev == "Critical":
+        return curses.color_pair(CP_RED) | curses.A_BOLD
+    if sev == "High":
+        return curses.color_pair(CP_RED)
+    if sev == "Medium":
+        return curses.color_pair(CP_YELLOW)
+    if sev == "Low":
+        return curses.color_pair(CP_CYAN)
+    return curses.A_DIM
+
+
+def _draw_header(win: Any, report: ScanReport, width: int) -> int:
+    """Draw 4-line compact SOC header; returns next available row index."""
+    kev_hits = sum(1 for f in report.findings if f.kev_cves)
+    patchable = sum(1 for f in report.findings if f.fixed)
+    k_state = "REBOOT" if report.kernel_mismatch else "synced"
+
+    # Line 0: Title + Verdict badge
+    title = "COOKED? // ARCH SOC RADAR"
+    badge = f" [{report.verdict} {report.score}/100] "
+    _safe_addstr(win, 0, 0, title, curses.A_BOLD | curses.color_pair(CP_CYAN))
+    badge_x = min(len(title) + 2, max(0, width - len(badge) - 1))
+    _safe_addstr(win, 0, badge_x, badge, _verdict_attr(report.verdict) | curses.A_REVERSE)
+
+    # Line 1: Host, kernel, packages, KEV
+    meta1 = (
+        f"Host: {report.hostname} | Kernel: {report.running_kernel} ({k_state}) | "
+        f"Pkgs: {report.pkg_count} | KEV: {kev_hits}"
+    )
+    _safe_addstr(win, 1, 0, meta1, curses.color_pair(CP_CYAN))
+
+    # Line 2: Findings & host checks summary
+    meta2 = (
+        f"Findings: {len(report.findings)} (patchable: {patchable}) | "
+        f"Exposed: {len(report.exposed_ports)} | Failed units: {len(report.failed_units)}"
+    )
+    if report.qkk_issues:
+        meta2 += f" | Qkk: {len(report.qkk_issues)}"
+    _safe_addstr(win, 2, 0, meta2, curses.A_DIM)
+
+    # Line 3: Rule
+    _safe_addstr(win, 3, 0, "─" * max(0, width - 1), curses.A_DIM)
+    return 4
+
+
+def _draw_zero_findings(win: Any, report: ScanReport, top_y: int, bottom_y: int) -> None:
+    y = top_y
+    if y >= bottom_y:
+        return
+    _safe_addstr(
+        win,
+        y,
+        0,
+        "✓ Zero vulnerable packages matched in Arch Security Tracker.",
+        curses.color_pair(CP_GREEN) | curses.A_BOLD,
+    )
+    y += 2
+    if y < bottom_y:
+        _safe_addstr(win, y, 0, "Host Checks:", curses.A_BOLD | curses.color_pair(CP_CYAN))
+        y += 1
+
+    if y < bottom_y:
+        if report.exposed_ports:
+            ports = ", ".join(f"{p}:{a}({proc})" for p, a, proc in report.exposed_ports)
+            _safe_addstr(win, y, 2, f"Exposed Sockets : {ports}", curses.color_pair(CP_YELLOW))
+        else:
+            _safe_addstr(
+                win, y, 2, "Exposed Sockets : None (loopback only)", curses.color_pair(CP_GREEN)
+            )
+        y += 1
+
+    if y < bottom_y:
+        if report.failed_units:
+            units = ", ".join(report.failed_units)
+            _safe_addstr(win, y, 2, f"Failed Units    : {units}", curses.color_pair(CP_RED))
+        else:
+            _safe_addstr(win, y, 2, "Failed Units    : 0 failed", curses.color_pair(CP_GREEN))
+        y += 1
+
+    if y < bottom_y and report.qkk_issues:
+        _safe_addstr(
+            win,
+            y,
+            2,
+            f"Integrity (-Qkk): {len(report.qkk_issues)} warnings",
+            curses.color_pair(CP_RED),
+        )
+
+
+def _format_row(f: Finding, width: int) -> str:
+    """Format a single findings row fitted to terminal width (80+ cols)."""
+    pkg_w = 15 if width < 92 else 18
+    sev_w = 8
+    epss_w = 6
+    stat_w = 15 if width < 92 else 18
+    fixed_cols = pkg_w + sev_w + epss_w + stat_w + 4  # 4 spaces between 5 columns
+    cve_w = max(8, width - fixed_cols - 1)
+
+    epss_str = f"{f.epss * 100:.1f}%" if f.epss is not None else "-"
+    status_str = f.fixed if f.fixed else "unfixed"
+    cve_part = ", ".join(f.cves[:2]) + (f" (+{len(f.cves) - 2})" if len(f.cves) > 2 else "")
+    if f.kev_cves:
+        cve_part = f"[KEV] {cve_part}"
+
+    return (
+        f"{_clip(f.package, pkg_w)} "
+        f"{_clip(f.severity, sev_w)} "
+        f"{epss_str.rjust(epss_w)} "
+        f"{_clip(status_str, stat_w)} "
+        f"{_clip(cve_part, cve_w)}"
+    )
+
+
+def _draw_table_header(win: Any, y: int, width: int) -> None:
+    pkg_w = 15 if width < 92 else 18
+    sev_w = 8
+    epss_w = 6
+    stat_w = 15 if width < 92 else 18
+    fixed_cols = pkg_w + sev_w + epss_w + stat_w + 4
+    cve_w = max(8, width - fixed_cols - 1)
+
+    hdr = (
+        f"{_clip('Pkg', pkg_w)} "
+        f"{_clip('Sev', sev_w)} "
+        f"{'EPSS'.rjust(epss_w)} "
+        f"{_clip('Status/Fixed', stat_w)} "
+        f"{_clip('KEV/CVEs', cve_w)}"
+    )
+    _safe_addstr(win, y, 0, hdr, curses.A_BOLD | curses.A_UNDERLINE)
+
+
+def _draw_detail_pane(win: Any, finding: Finding, top_y: int, bottom_y: int, width: int) -> None:
+    if top_y >= bottom_y:
+        return
+    _safe_addstr(win, top_y, 0, "─" * max(0, width - 1), curses.color_pair(CP_CYAN))
+    y = top_y + 1
+
+    url = f"https://security.archlinux.org/{finding.avg}"
+    epss_summary = (
+        f"{finding.epss * 100:.1f}% (p{finding.epss_percentile * 100:.0f})"
+        if finding.epss is not None and finding.epss_percentile is not None
+        else (f"{finding.epss * 100:.1f}%" if finding.epss is not None else "n/a")
+    )
+    kev_str = ", ".join(finding.kev_cves) if finding.kev_cves else "None"
+    fix_cmd = f"sudo pacman -Syu {finding.package}"
+
+    if finding.cve_epss:
+        breakdown = ", ".join(
+            f"{cve}:{score * 100:.1f}%"
+            for cve, score in sorted(finding.cve_epss.items(), key=lambda kv: -kv[1])[:4]
+        )
+        if len(finding.cve_epss) > 4:
+            breakdown += f" (+{len(finding.cve_epss) - 4})"
+    else:
+        breakdown = ", ".join(finding.cves[:4]) or "None"
+
+    rows = [
+        (f"AVG : {finding.avg}  {url}", curses.A_BOLD | curses.color_pair(CP_CYAN)),
+        (
+            f"Pkg : {finding.package}   Sev: {finding.severity}   Ver: {finding.installed} -> {finding.fixed or 'unfixed'}",
+            _sev_attr(finding.severity, bool(finding.kev_cves)),
+        ),
+        (
+            f"KEV : {kev_str}",
+            curses.color_pair(CP_RED) | curses.A_BOLD if finding.kev_cves else curses.A_DIM,
+        ),
+        (f"EPSS: {epss_summary}   CVEs: {breakdown}", 0),
+        (
+            f"Fix : {fix_cmd}" + ("" if finding.fixed else "  (upstream unfixed)"),
+            curses.color_pair(CP_GREEN) if finding.fixed else curses.color_pair(CP_YELLOW),
+        ),
+    ]
+
+    for text, attr in rows:
+        if y >= bottom_y:
+            break
+        _safe_addstr(win, y, 0, text, attr)
+        y += 1
+
+
+def _draw_footer(win: Any, status_msg: str, show_detail: bool, max_y: int, width: int) -> None:
+    if max_y >= 2:
+        _safe_addstr(win, max_y - 2, 0, status_msg, curses.color_pair(CP_CYAN))
+    if max_y >= 1:
+        esc_hint = "  [Esc] Close" if show_detail else ""
+        help_bar = (
+            f"[j/k] Nav  [Enter] Detail{esc_hint}  [c] Copy fix  [e] Export MD  [r] Refresh  [q] Quit"
+        )
+        _safe_addstr(win, max_y - 1, 0, help_bar, curses.A_REVERSE)
+
+
+def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport:
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    _init_colors()
+
+    report = initial_report
+    cursor = 0
+    scroll = 0
+    show_detail = False
+    status_msg = "Ready. Press Enter to inspect finding, c to copy fix, e to export MD."
+
+    while True:
+        stdscr.erase()
+        max_y, max_x = stdscr.getmaxyx()
+
+        if max_y < 8 or max_x < 40:
+            _safe_addstr(stdscr, 0, 0, "Terminal too small (need >= 40x8). Press q to quit.")
+            stdscr.refresh()
+            ch = stdscr.getch()
+            if ch in (ord("q"), ord("Q")):
+                return report
+            continue
+
+        top_y = _draw_header(stdscr, report, max_x)
+        footer_y = max_y - 2
+
+        if not report.findings:
+            _draw_zero_findings(stdscr, report, top_y, footer_y)
+        else:
+            cursor = max(0, min(cursor, len(report.findings) - 1))
+            detail_height = 7 if (show_detail and (footer_y - top_y) >= 10) else 0
+            list_bottom = footer_y - detail_height
+
+            _draw_table_header(stdscr, top_y, max_x)
+            list_start = top_y + 1
+            visible_rows = max(1, list_bottom - list_start)
+
+            if cursor < scroll:
+                scroll = cursor
+            elif cursor >= scroll + visible_rows:
+                scroll = cursor - visible_rows + 1
+
+            for idx in range(scroll, min(len(report.findings), scroll + visible_rows)):
+                row_y = list_start + (idx - scroll)
+                f = report.findings[idx]
+                line = _format_row(f, max_x)
+                attr = _sev_attr(f.severity, bool(f.kev_cves))
+                if idx == cursor:
+                    attr |= curses.A_REVERSE
+                _safe_addstr(stdscr, row_y, 0, line, attr)
+
+            if detail_height > 0:
+                _draw_detail_pane(stdscr, report.findings[cursor], list_bottom, footer_y, max_x)
+
+        _draw_footer(stdscr, status_msg, show_detail, max_y, max_x)
+        stdscr.refresh()
+
+        ch = stdscr.getch()
+        if ch in (ord("q"), ord("Q")):
+            return report
+        if ch == 27:  # Esc
+            if show_detail:
+                show_detail = False
+                status_msg = "Closed detail pane."
+        elif ch in (ord("j"), curses.KEY_DOWN):
+            if report.findings:
+                cursor = min(len(report.findings) - 1, cursor + 1)
+        elif ch in (ord("k"), curses.KEY_UP):
+            if report.findings:
+                cursor = max(0, cursor - 1)
+        elif ch in (ord("g"), curses.KEY_HOME):
+            cursor = 0
+        elif ch in (ord("G"), curses.KEY_END):
+            if report.findings:
+                cursor = len(report.findings) - 1
+        elif ch in (10, 13, curses.KEY_ENTER):
+            if report.findings:
+                show_detail = not show_detail
+        elif ch in (ord("c"), ord("C")):
+            if report.findings:
+                pkg = report.findings[cursor].package
+                _, msg = copy_to_clipboard(f"sudo pacman -Syu {pkg}")
+                status_msg = msg
+            else:
+                status_msg = "No finding selected to copy."
+        elif ch in (ord("e"), ord("E")):
+            try:
+                out_path = export_markdown(report)
+                status_msg = f"Exported: {out_path}"
+            except OSError as exc:
+                status_msg = f"Export failed: {exc}"
+        elif ch in (ord("r"), ord("R")):
+            status_msg = "Refreshing feeds & rescanning..."
+            _draw_footer(stdscr, status_msg, show_detail, max_y, max_x)
+            stdscr.refresh()
+            try:
+                report = run_scan(refresh=True, deep=deep)
+                cursor = 0
+                scroll = 0
+                show_detail = False
+                status_msg = (
+                    f"Refreshed: {report.verdict} ({report.score}/100), "
+                    f"{len(report.findings)} findings."
+                )
+            except Exception as exc:
+                status_msg = f"Refresh failed: {exc}"
+
+
+def run_tui(initial_report: ScanReport, deep: bool = False) -> ScanReport:
+    """Launch curses TUI and return the latest ScanReport on exit."""
+    os.environ.setdefault("ESCDELAY", "25")
+    return curses.wrapper(_tui_loop, initial_report, deep)
