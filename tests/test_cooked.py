@@ -1,0 +1,519 @@
+"""Unit tests for cooked engine, renderer, TUI helpers, and CLI."""
+
+from __future__ import annotations
+
+import curses
+import io
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from cooked import __version__
+from cooked.cli import evaluate_exit_code, main
+from cooked.engine import (
+    Finding,
+    ScanReport,
+    check_kernel_sync,
+    compute_verdict,
+    copy_to_clipboard,
+    enrich_findings_epss,
+    export_markdown,
+    fetch_epss,
+    get_exposed_listeners,
+    get_failed_units,
+    get_qkk_issues,
+    match_vulnerabilities,
+    sort_findings,
+)
+from cooked.render import _format_epss, report_to_dict
+from cooked.tui import _clip, _format_row, _safe_addstr
+
+
+def _simple_vercmp(a: str, b: str) -> int:
+    """Minimal numeric-tuple version comparator for deterministic tests."""
+    ta = tuple(int(x) for x in a.replace("-", ".").split(".") if x.isdigit())
+    tb = tuple(int(x) for x in b.replace("-", ".").split(".") if x.isdigit())
+    return (ta > tb) - (ta < tb)
+
+
+def _make_finding(
+    package: str = "openssl",
+    installed: str = "3.0.0-1",
+    fixed: str | None = "3.0.1-1",
+    avg: str = "AVG-1000",
+    severity: str = "High",
+    cves: list[str] | None = None,
+    kev_cves: list[str] | None = None,
+    epss: float | None = None,
+    epss_percentile: float | None = None,
+) -> Finding:
+    return Finding(
+        package=package,
+        installed=installed,
+        fixed=fixed,
+        avg=avg,
+        severity=severity,
+        cves=cves if cves is not None else ["CVE-2025-0001"],
+        kev_cves=kev_cves if kev_cves is not None else [],
+        epss=epss,
+        epss_percentile=epss_percentile,
+    )
+
+
+def _make_report(
+    findings: list[Finding] | None = None,
+    verdict: str = "CHILL",
+    score: int = 100,
+    kernel_mismatch: bool = False,
+    exposed_ports: list[tuple[str, str, str]] | None = None,
+    failed_units: list[str] | None = None,
+    qkk_issues: list[str] | None = None,
+) -> ScanReport:
+    return ScanReport(
+        hostname="archbox",
+        running_kernel="6.12.1-arch1-1",
+        installed_kernels={"linux": "6.12.1.arch1-1"},
+        kernel_mismatch=kernel_mismatch,
+        pkg_count=512,
+        kev_catalog_ver="2026.01.01",
+        findings=findings or [],
+        exposed_ports=exposed_ports or [],
+        failed_units=failed_units or [],
+        qkk_issues=qkk_issues or [],
+        verdict=verdict,
+        score=score,
+    )
+
+
+class TestVersionMatching(unittest.TestCase):
+    @mock.patch("cooked.engine.vercmp", side_effect=_simple_vercmp)
+    def test_fixed_vs_installed_and_status_filtering(self, _mock_vercmp: mock.Mock) -> None:
+        installed = {
+            "pkg-vuln": "1.0.0-1",
+            "pkg-patched": "1.2.0-1",
+            "pkg-unfixed-hit": "2.1.0-1",
+            "pkg-unfixed-old": "1.9.0-1",
+            "pkg-ignored": "1.0.0-1",
+        }
+        arch_sec = [
+            # installed < fixed -> vulnerable; fixed < installed -> safe; uninstalled skipped
+            {
+                "name": "AVG-1",
+                "status": "Fixed",
+                "packages": ["pkg-vuln", "pkg-patched", "pkg-missing"],
+                "fixed": "1.1.0-1",
+                "affected": "1.0.0-1",
+                "severity": "High",
+                "issues": ["CVE-2025-1111"],
+            },
+            # unfixed Vulnerable: installed >= affected -> vulnerable; installed < affected -> safe
+            {
+                "name": "AVG-2",
+                "status": "Vulnerable",
+                "packages": ["pkg-unfixed-hit", "pkg-unfixed-old"],
+                "fixed": None,
+                "affected": "2.0.0-1",
+                "severity": "Medium",
+                "issues": ["CVE-2025-2222"],
+            },
+            # Not affected / Unknown skipped
+            {
+                "name": "AVG-3",
+                "status": "Not affected",
+                "packages": ["pkg-ignored"],
+                "fixed": "9.9.9-1",
+                "severity": "Critical",
+                "issues": ["CVE-2025-3333"],
+            },
+            {
+                "name": "AVG-4",
+                "status": "Unknown",
+                "packages": ["pkg-ignored"],
+                "fixed": "9.9.9-1",
+                "severity": "Critical",
+                "issues": ["CVE-2025-4444"],
+            },
+        ]
+        findings = match_vulnerabilities(installed, arch_sec, kev_cves={"CVE-2025-1111"})
+        self.assertEqual([f.package for f in findings], ["pkg-vuln", "pkg-unfixed-hit"])
+        self.assertEqual(findings[0].kev_cves, ["CVE-2025-1111"])
+        self.assertIsNone(findings[1].fixed)
+
+    @mock.patch("cooked.engine.vercmp", side_effect=_simple_vercmp)
+    def test_multiple_packages_in_single_avg(self, _mock_vercmp: mock.Mock) -> None:
+        installed = {"libfoo": "1.0.0", "foo-tools": "1.0.0"}
+        arch_sec = [
+            {
+                "name": "AVG-9",
+                "status": "Fixed",
+                "packages": ["libfoo", "foo-tools"],
+                "fixed": "1.0.1",
+                "severity": "Low",
+                "issues": ["CVE-2025-9999"],
+            }
+        ]
+        findings = match_vulnerabilities(installed, arch_sec, kev_cves=set())
+        self.assertEqual([f.package for f in findings], ["foo-tools", "libfoo"])
+
+
+class TestKevEpssAndSorting(unittest.TestCase):
+    def test_sort_findings_priority(self) -> None:
+        items = [
+            _make_finding(package="unfixed-hi", fixed=None, severity="Critical", epss=0.9),
+            _make_finding(package="patch-low-b", fixed="2.0", severity="Low", epss=0.1),
+            _make_finding(package="patch-low-a", fixed="2.0", severity="Low", epss=0.1),
+            _make_finding(package="patch-med", fixed="2.0", severity="Medium", epss=0.1),
+            _make_finding(package="patch-epss", fixed="2.0", severity="Low", epss=0.8),
+            _make_finding(
+                package="kev-unfixed", fixed=None, severity="Low", kev_cves=["CVE-2025-0001"]
+            ),
+            _make_finding(
+                package="kev-patch", fixed="2.0", severity="Low", kev_cves=["CVE-2025-0002"]
+            ),
+        ]
+        ordered = [f.package for f in sort_findings(items)]
+        self.assertEqual(
+            ordered,
+            [
+                "kev-patch",
+                "kev-unfixed",
+                "patch-epss",
+                "patch-med",
+                "patch-low-a",
+                "patch-low-b",
+                "unfixed-hi",
+            ],
+        )
+
+    def test_enrich_findings_picks_max_epss(self) -> None:
+        f = _make_finding(cves=["CVE-2025-0001", "CVE-2025-0002", "CVE-2025-0003"])
+        epss_map = {
+            "CVE-2025-0001": (0.12, 0.50),
+            "CVE-2025-0002": (0.75, 0.98),
+        }
+        enrich_findings_epss([f], epss_map)
+        self.assertAlmostEqual(f.epss or 0.0, 0.75)
+        self.assertAlmostEqual(f.epss_percentile or 0.0, 0.98)
+        self.assertEqual(f.cve_epss, {"CVE-2025-0001": 0.12, "CVE-2025-0002": 0.75})
+
+    def test_fetch_epss_batching_cache_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir}):
+                cves = [f"CVE-2025-{i:04d}" for i in range(1, 106)]  # 105 -> 2 batches (100 + 5)
+
+                def fake_get(_url: str, params: dict[str, str], **_kwargs: object) -> mock.Mock:
+                    batch = params["cve"].split(",")
+                    resp = mock.Mock()
+                    resp.raise_for_status.return_value = None
+                    # Omit CVE-2025-0105 to test missing-cache tracking
+                    resp.json.return_value = {
+                        "data": [
+                            {"cve": c, "epss": "0.25", "percentile": "0.80"}
+                            for c in batch
+                            if c != "CVE-2025-0105"
+                        ]
+                    }
+                    return resp
+
+                with mock.patch("cooked.engine.requests.get", side_effect=fake_get) as mock_get:
+                    result = fetch_epss(cves)
+                    self.assertEqual(mock_get.call_count, 2)
+                    self.assertEqual(len(result), 104)
+                    self.assertNotIn("CVE-2025-0105", result)
+
+                # Cache hit within 1h -> zero HTTP calls (including missing CVE)
+                with mock.patch(
+                    "cooked.engine.requests.get", side_effect=AssertionError("should not fetch")
+                ):
+                    cached = fetch_epss(["CVE-2025-0001", "CVE-2025-0105"])
+                    self.assertEqual(cached, {"CVE-2025-0001": (0.25, 0.80)})
+
+                # Cache miss when expired -> refetches
+                cache_file = Path(tmpdir) / "cooked-radar" / "epss.json"
+                old_ts = time.time() - 7200
+                os.utime(cache_file, (old_ts, old_ts))
+                with mock.patch("cooked.engine.requests.get", side_effect=fake_get) as mock_get:
+                    refetched = fetch_epss(["CVE-2025-0001"])
+                    self.assertEqual(mock_get.call_count, 1)
+                    self.assertEqual(refetched, {"CVE-2025-0001": (0.25, 0.80)})
+
+                # Graceful fallback when network fails
+                with mock.patch(
+                    "cooked.engine.requests.get", side_effect=RuntimeError("network down")
+                ):
+                    fallback = fetch_epss(["CVE-2025-9999"], refresh=True)
+                    self.assertEqual(fallback, {})
+
+
+class TestHostChecks(unittest.TestCase):
+    def test_check_kernel_sync_variants(self) -> None:
+        cases = [
+            ("6.12.1-arch1-1", {"linux": "6.12.1.arch1-1"}, False),
+            ("6.12.1-arch1-1", {"linux": "6.12.4.arch1-1"}, True),
+            ("6.6.65-1-lts", {"linux-lts": "6.6.65-1"}, False),
+            ("6.12.1-zen1-1-zen", {"linux-zen": "6.12.1.zen1-1"}, False),
+            ("6.12.3-2-cachyos", {"linux-cachyos": "6.12.3-2"}, False),
+            ("6.12.1-2-cachyos", {"linux-cachyos": "6.12.5-1"}, True),
+            ("6.12.1-arch1-1", {"bash": "5.2.0-1"}, False),
+        ]
+        for running, installed, expect_mismatch in cases:
+            with self.subTest(running=running, installed=installed):
+                kernels, mismatch = check_kernel_sync(running, installed)
+                self.assertEqual(mismatch, expect_mismatch)
+                if "bash" in installed:
+                    self.assertEqual(kernels, {})
+
+    @mock.patch("cooked.engine.run_cmd")
+    def test_get_exposed_listeners(self, mock_run: mock.Mock) -> None:
+        mock_run.return_value = "\n".join(
+            [
+                'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=100,fd=3))',
+                'tcp LISTEN 0 128 [::]:443 [::]:* users:(("nginx",pid=200,fd=4))',
+                "udp UNCONN 0 0 *:5353 *:*",
+                'tcp LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=300,fd=5))',
+                'tcp LISTEN 0 128 [::1]:631 [::]:* users:(("cupsd",pid=400,fd=6))',
+            ]
+        )
+        exposed = get_exposed_listeners()
+        self.assertEqual(
+            exposed,
+            [
+                ("tcp", "0.0.0.0:22", "sshd"),
+                ("tcp", "[::]:443", "nginx"),
+                ("udp", "*:5353", "-"),
+            ],
+        )
+
+    @mock.patch("cooked.engine.run_cmd")
+    def test_get_failed_units(self, mock_run: mock.Mock) -> None:
+        mock_run.return_value = (
+            "docker.service loaded failed failed Docker\n"
+            "backup.timer   loaded failed failed Backup\n"
+        )
+        self.assertEqual(get_failed_units(), ["docker.service", "backup.timer"])
+
+    def test_get_qkk_issues(self) -> None:
+        fake_res = subprocess.CompletedProcess(
+            args=["pacman", "-Qkk", "-q"],
+            returncode=1,
+            stdout="\n".join(f"warning: pkg{i}: /etc/f{i} (Modification time mismatch)" for i in range(25)),
+            stderr="pkgX: /usr/bin/x modified\nok line ignored\n",
+        )
+        with mock.patch("cooked.engine.subprocess.run", return_value=fake_res):
+            issues = get_qkk_issues()
+            self.assertEqual(len(issues), 20)
+            self.assertTrue(issues[0].startswith("warning: pkg0"))
+
+        with mock.patch("cooked.engine.subprocess.run", side_effect=FileNotFoundError):
+            self.assertEqual(get_qkk_issues(), [])
+
+
+class TestVerdictCalibration(unittest.TestCase):
+    def test_chill_and_unfixed_noise_cap(self) -> None:
+        verdict, score = compute_verdict([], False, [], [], [])
+        self.assertEqual((verdict, score), ("CHILL", 100))
+
+        # 30 unfixed findings cap at -15 -> score 85 -> still CHILL
+        unfixed = [_make_finding(package=f"p{i}", fixed=None, epss=0.9) for i in range(30)]
+        verdict, score = compute_verdict(unfixed, False, [], [], [])
+        self.assertEqual((verdict, score), ("CHILL", 85))
+
+    def test_warm_triggers(self) -> None:
+        # Patchable medium
+        v, s = compute_verdict([_make_finding(severity="Medium")], False, [], [], [])
+        self.assertEqual((v, s), ("WARM", 95))
+
+        # Kernel mismatch (-15)
+        v, s = compute_verdict([], True, [], [], [])
+        self.assertEqual((v, s), ("WARM", 85))
+
+        # Exposed port (-10) + failed unit (-5)
+        v, s = compute_verdict([], False, [("tcp", "0.0.0.0:22", "sshd")], ["foo.service"], [])
+        self.assertEqual((v, s), ("WARM", 85))
+
+        # High EPSS (>= 0.5) on patchable adds -10 on top of High (-15)
+        v, s = compute_verdict([_make_finding(severity="High", epss=0.6)], False, [], [], [])
+        self.assertEqual((v, s), ("WARM", 75))
+
+    def test_cooked_overrides_and_clamping(self) -> None:
+        # KEV override even with score >= 50
+        kev_f = _make_finding(severity="Low", kev_cves=["CVE-2025-0001"])
+        v, s = compute_verdict([kev_f], False, [], [], [])
+        self.assertEqual((v, s), ("COOKED", 60))
+
+        # Patchable Critical override
+        crit_f = _make_finding(severity="Critical")
+        v, s = compute_verdict([crit_f], False, [], [], [])
+        self.assertEqual((v, s), ("COOKED", 85))
+
+        # Qkk integrity override
+        v, s = compute_verdict([], False, [], [], ["warning: coreutils: modified"])
+        self.assertEqual((v, s), ("COOKED", 85))
+
+        # Score floor at 0
+        many = [_make_finding(package=f"k{i}", kev_cves=["CVE-2025-0001"]) for i in range(5)]
+        v, s = compute_verdict(many, True, [("tcp", "0.0.0.0:22", "sshd")], ["a.service"], ["w"])
+        self.assertEqual((v, s), ("COOKED", 0))
+
+
+class TestCliAndExitCodes(unittest.TestCase):
+    def test_evaluate_exit_code_matrix(self) -> None:
+        chill = _make_report(verdict="CHILL", score=100)
+        warm_high = _make_report(
+            findings=[_make_finding(severity="High")], verdict="WARM", score=85
+        )
+        cooked_crit = _make_report(
+            findings=[_make_finding(severity="Critical")], verdict="COOKED", score=85
+        )
+        cooked_kev = _make_report(
+            findings=[_make_finding(severity="Low", kev_cves=["CVE-2025-0001"])],
+            verdict="COOKED",
+            score=60,
+        )
+
+        self.assertEqual(evaluate_exit_code(chill, None), 0)
+        self.assertEqual(evaluate_exit_code(warm_high, None), 0)
+        self.assertEqual(evaluate_exit_code(warm_high, "warm"), 2)
+        self.assertEqual(evaluate_exit_code(warm_high, "high"), 2)
+        self.assertEqual(evaluate_exit_code(warm_high, "critical"), 0)
+        self.assertEqual(evaluate_exit_code(cooked_crit, "critical"), 2)
+        self.assertEqual(evaluate_exit_code(cooked_crit, "kev"), 0)
+        self.assertEqual(evaluate_exit_code(cooked_kev, "kev"), 2)
+        self.assertEqual(evaluate_exit_code(cooked_kev, "cooked"), 2)
+
+    def test_main_json_plain_fail_on_and_version(self) -> None:
+        report = _make_report(
+            findings=[_make_finding(severity="High", epss=0.42)],
+            verdict="WARM",
+            score=85,
+        )
+
+        # --json
+        buf = io.StringIO()
+        with mock.patch("cooked.cli.run_scan", return_value=report), redirect_stdout(buf):
+            rc = main(["--json", "--fail-on", "warm"])
+        self.assertEqual(rc, 2)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["verdict"], "WARM")
+        self.assertEqual(parsed["findings"][0]["package"], "openssl")
+
+        # --plain + --fail-on kev (no KEV -> 0)
+        buf = io.StringIO()
+        with mock.patch("cooked.cli.run_scan", return_value=report), redirect_stdout(buf):
+            rc = main(["--plain", "--fail-on", "kev"])
+        self.assertEqual(rc, 0)
+        self.assertIn("VERDICT: WARM", buf.getvalue())
+
+        # --plain + --fail-on cooked (WARM -> 0)
+        with mock.patch("cooked.cli.run_scan", return_value=report), redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--plain", "--fail-on", "cooked"]), 0)
+
+        # --version
+        buf = io.StringIO()
+        with redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+            main(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn(__version__, buf.getvalue())
+
+
+class TestExportClipboardAndHelpers(unittest.TestCase):
+    def test_export_markdown_content(self) -> None:
+        finding = _make_finding(
+            package="curl",
+            installed="8.0.0-1",
+            fixed="8.1.0-1",
+            avg="AVG-4242",
+            severity="Critical",
+            cves=["CVE-2025-1234"],
+            kev_cves=["CVE-2025-1234"],
+            epss=0.876,
+            epss_percentile=0.99,
+        )
+        report = _make_report(
+            findings=[finding],
+            verdict="COOKED",
+            score=40,
+            kernel_mismatch=True,
+            exposed_ports=[("tcp", "0.0.0.0:22", "sshd")],
+            failed_units=["nginx.service"],
+            qkk_issues=["warning: curl: modified"],
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = export_markdown(report, Path(tmpdir) / "triage.md")
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("**COOKED** (40/100)", text)
+            self.assertIn("REBOOT NEEDED", text)
+            self.assertIn("87.6%", text)
+            self.assertIn("[AVG-4242](https://security.archlinux.org/AVG-4242)", text)
+            self.assertIn("**KEV: CVE-2025-1234**", text)
+            self.assertIn("sudo pacman -Syu curl", text)
+            self.assertIn("`tcp:0.0.0.0:22` (sshd)", text)
+            self.assertIn("`nginx.service`", text)
+
+    def test_copy_to_clipboard(self) -> None:
+        ok_res = subprocess.CompletedProcess(["wl-copy"], 0, "", "")
+        with mock.patch("cooked.engine.subprocess.run", return_value=ok_res):
+            ok, msg = copy_to_clipboard("sudo pacman -Syu curl")
+            self.assertTrue(ok)
+            self.assertIn("Copied:", msg)
+
+        with mock.patch("cooked.engine.subprocess.run", side_effect=FileNotFoundError):
+            ok, msg = copy_to_clipboard("x")
+            self.assertFalse(ok)
+            self.assertIn("wl-copy not found", msg)
+
+        fail_res = subprocess.CompletedProcess(["wl-copy"], 1, "", "no display")
+        with mock.patch("cooked.engine.subprocess.run", return_value=fail_res):
+            ok, msg = copy_to_clipboard("x")
+            self.assertFalse(ok)
+            self.assertEqual(msg, "no display")
+
+    def test_tui_and_render_helpers(self) -> None:
+        # _clip
+        self.assertEqual(_clip("abc", 5), "abc  ")
+        self.assertEqual(_clip("abcdef", 4), "abc…")
+        self.assertEqual(_clip("abcdef", 1), "a")
+        self.assertEqual(_clip("abcdef", 0), "")
+
+        # _safe_addstr clips & skips bottom-right cell & swallows curses.error
+        win = mock.Mock()
+        win.getmaxyx.return_value = (10, 20)
+        _safe_addstr(win, 9, 15, "1234567890", 0)
+        win.addstr.assert_called_once_with(9, 15, "1234", 0)
+
+        win.addstr.reset_mock()
+        _safe_addstr(win, 10, 0, "oob", 0)
+        win.addstr.assert_not_called()
+
+        win.addstr.side_effect = curses.error("boom")
+        _safe_addstr(win, 0, 0, "ok", 0)  # must not raise
+
+        # _format_row
+        f = _make_finding(
+            package="openssl",
+            fixed="3.0.1-1",
+            severity="Critical",
+            kev_cves=["CVE-2025-0001"],
+            epss=0.65,
+        )
+        row80 = _format_row(f, 80)
+        self.assertIn("openssl", row80)
+        self.assertIn("65.0%", row80)
+        self.assertIn("[KEV]", row80)
+        self.assertLessEqual(len(row80), 80)
+
+        # render helpers
+        self.assertEqual(_format_epss(None).plain, "-")
+        self.assertEqual(_format_epss(0.55).plain, "55.0%")
+        d = report_to_dict(_make_report())
+        self.assertEqual(d["hostname"], "archbox")
+
+
+if __name__ == "__main__":
+    unittest.main()
