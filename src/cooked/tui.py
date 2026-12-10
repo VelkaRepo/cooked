@@ -19,7 +19,6 @@ CP_GREEN = 1
 CP_YELLOW = 2
 CP_RED = 3
 CP_CYAN = 4
-CP_DIM = 5
 
 
 def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
@@ -62,7 +61,6 @@ def _init_colors() -> None:
     curses.init_pair(CP_YELLOW, curses.COLOR_YELLOW, bg)
     curses.init_pair(CP_RED, curses.COLOR_RED, bg)
     curses.init_pair(CP_CYAN, curses.COLOR_CYAN, bg)
-    curses.init_pair(CP_DIM, curses.COLOR_WHITE, bg)
 
 
 def _verdict_attr(verdict: str) -> int:
@@ -163,14 +161,19 @@ def _draw_zero_findings(win: Any, report: ScanReport, top_y: int, bottom_y: int)
         )
 
 
-def _format_row(f: Finding, width: int) -> str:
-    """Format a single findings row fitted to terminal width (80+ cols)."""
+def _col_widths(width: int) -> tuple[int, int, int, int, int]:
     pkg_w = 15 if width < 92 else 18
     sev_w = 8
     epss_w = 6
     stat_w = 15 if width < 92 else 18
     fixed_cols = pkg_w + sev_w + epss_w + stat_w + 4  # 4 spaces between 5 columns
     cve_w = max(8, width - fixed_cols - 1)
+    return pkg_w, sev_w, epss_w, stat_w, cve_w
+
+
+def _format_row(f: Finding, width: int) -> str:
+    """Format a single findings row fitted to terminal width (80+ cols)."""
+    pkg_w, sev_w, epss_w, stat_w, cve_w = _col_widths(width)
 
     epss_str = f"{f.epss * 100:.1f}%" if f.epss is not None else "-"
     status_str = f.fixed if f.fixed else "unfixed"
@@ -188,12 +191,7 @@ def _format_row(f: Finding, width: int) -> str:
 
 
 def _draw_table_header(win: Any, y: int, width: int) -> None:
-    pkg_w = 15 if width < 92 else 18
-    sev_w = 8
-    epss_w = 6
-    stat_w = 15 if width < 92 else 18
-    fixed_cols = pkg_w + sev_w + epss_w + stat_w + 4
-    cve_w = max(8, width - fixed_cols - 1)
+    pkg_w, sev_w, epss_w, stat_w, cve_w = _col_widths(width)
 
     hdr = (
         f"{_clip('Pkg', pkg_w)} "
@@ -255,18 +253,22 @@ def _draw_detail_pane(win: Any, finding: Finding, top_y: int, bottom_y: int, wid
 
 
 def _draw_footer(win: Any, status_msg: str, show_detail: bool, max_y: int, width: int) -> None:
+    pad_w = max(0, width - 1)
     if max_y >= 2:
-        _safe_addstr(win, max_y - 2, 0, status_msg, curses.color_pair(CP_CYAN))
+        _safe_addstr(win, max_y - 2, 0, status_msg.ljust(pad_w), curses.color_pair(CP_CYAN))
     if max_y >= 1:
         esc_hint = "  [Esc] Close" if show_detail else ""
         help_bar = (
             f"[j/k] Nav  [Enter] Detail{esc_hint}  [c] Copy fix  [e] Export MD  [r] Refresh  [q] Quit"
         )
-        _safe_addstr(win, max_y - 1, 0, help_bar, curses.A_REVERSE)
+        _safe_addstr(win, max_y - 1, 0, help_bar.ljust(pad_w), curses.A_REVERSE)
 
 
 def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport:
-    curses.curs_set(0)
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
     stdscr.keypad(True)
     _init_colors()
 
@@ -306,6 +308,7 @@ def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport
                 scroll = cursor
             elif cursor >= scroll + visible_rows:
                 scroll = cursor - visible_rows + 1
+            scroll = max(0, min(scroll, max(0, len(report.findings) - visible_rows)))
 
             for idx in range(scroll, min(len(report.findings), scroll + visible_rows)):
                 row_y = list_start + (idx - scroll)

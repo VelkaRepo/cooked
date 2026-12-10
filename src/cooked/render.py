@@ -85,6 +85,7 @@ def render_plain(console: Console, report: ScanReport, limit: int = 15) -> None:
     )
 
     if report.findings:
+        limit = max(0, limit)
         shown = min(limit, len(report.findings))
         table = Table(
             title=f"Matched Arch CVEs ({len(report.findings)} total, top {shown})",

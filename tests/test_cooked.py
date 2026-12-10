@@ -10,9 +10,11 @@ import subprocess
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+import requests
 
 from cooked import __version__
 from cooked.cli import evaluate_exit_code, main
@@ -25,6 +27,7 @@ from cooked.engine import (
     enrich_findings_epss,
     export_markdown,
     fetch_epss,
+    fetch_json_cached,
     get_exposed_listeners,
     get_failed_units,
     get_qkk_issues,
@@ -250,6 +253,21 @@ class TestKevEpssAndSorting(unittest.TestCase):
                     fallback = fetch_epss(["CVE-2025-9999"], refresh=True)
                     self.assertEqual(fallback, {})
 
+    def test_fetch_json_cached_recovers_corrupt_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir}):
+                cache_dir = Path(tmpdir) / "cooked-radar"
+                cache_dir.mkdir(parents=True)
+                (cache_dir / "feed.json").write_text("{broken json", encoding="utf-8")
+
+                resp = mock.Mock()
+                resp.raise_for_status.return_value = None
+                resp.json.return_value = {"ok": True}
+                with mock.patch("cooked.engine.requests.get", return_value=resp) as mock_get:
+                    data = fetch_json_cached("https://example.test/feed.json", "feed.json")
+                    self.assertEqual(data, {"ok": True})
+                    self.assertEqual(mock_get.call_count, 1)
+
 
 class TestHostChecks(unittest.TestCase):
     def test_check_kernel_sync_variants(self) -> None:
@@ -260,6 +278,11 @@ class TestHostChecks(unittest.TestCase):
             ("6.12.1-zen1-1-zen", {"linux-zen": "6.12.1.zen1-1"}, False),
             ("6.12.3-2-cachyos", {"linux-cachyos": "6.12.3-2"}, False),
             ("6.12.1-2-cachyos", {"linux-cachyos": "6.12.5-1"}, True),
+            (
+                "6.12.3-2-cachyos",
+                {"linux-cachyos": "6.12.3-2", "linux-cachyos-headers": "6.12.5-1"},
+                False,
+            ),
             ("6.12.1-arch1-1", {"bash": "5.2.0-1"}, False),
         ]
         for running, installed, expect_mismatch in cases:
@@ -420,6 +443,23 @@ class TestCliAndExitCodes(unittest.TestCase):
             main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn(__version__, buf.getvalue())
+
+        # Network error -> exit 1 with stderr message
+        err = io.StringIO()
+        with (
+            mock.patch(
+                "cooked.cli.run_scan", side_effect=requests.ConnectionError("offline")
+            ),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(main(["--plain"]), 1)
+        self.assertIn("scan failed", err.getvalue())
+
+        # Invalid --limit -> argparse error (exit 2)
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+            main(["--plain", "--limit", "0"])
+        self.assertEqual(ctx.exception.code, 2)
 
 
 class TestExportClipboardAndHelpers(unittest.TestCase):

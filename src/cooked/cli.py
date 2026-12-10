@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 
+import requests
 from rich.console import Console
 
 from cooked import __version__
@@ -58,15 +59,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.limit < 1:
+        parser.error("--limit must be >= 1")
 
     use_tui = sys.stdout.isatty() and not args.plain and not args.as_json
     status_console = Console(stderr=args.as_json or use_tui)
 
-    with status_console.status(
-        "[bold cyan]Scanning local packages & threat feeds...[/bold cyan]",
-        spinner="dots",
-    ):
-        report = run_scan(refresh=args.refresh, deep=args.deep)
+    try:
+        with status_console.status(
+            "[bold cyan]Scanning local packages & threat feeds...[/bold cyan]",
+            spinner="dots",
+        ):
+            report = run_scan(refresh=args.refresh, deep=args.deep)
+    except (requests.RequestException, ValueError, OSError) as exc:
+        print(f"cooked: scan failed: {exc}", file=sys.stderr)
+        return 1
 
     if args.as_json:
         print(json.dumps(report_to_dict(report), indent=2))

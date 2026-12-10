@@ -80,9 +80,12 @@ def fetch_json_cached(url: str, cache_name: str, refresh: bool = False) -> Any:
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / cache_name
     if not refresh and cache_path.exists():
-        age = time.time() - cache_path.stat().st_mtime
-        if age < CACHE_TTL_SEC:
-            return json.loads(cache_path.read_text(encoding="utf-8"))
+        try:
+            age = time.time() - cache_path.stat().st_mtime
+            if age < CACHE_TTL_SEC:
+                return json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
 
     resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20)
     resp.raise_for_status()
@@ -107,11 +110,12 @@ def fetch_epss(cves: list[str], refresh: bool = False) -> dict[str, tuple[float,
             age = time.time() - cache_path.stat().st_mtime
             if age < CACHE_TTL_SEC:
                 raw = json.loads(cache_path.read_text(encoding="utf-8"))
-                for cve, vals in raw.get("scores", {}).items():
-                    if isinstance(vals, list) and len(vals) == 2:
-                        scores[cve] = (float(vals[0]), float(vals[1]))
-                missing_cached = set(raw.get("missing", []))
-        except (OSError, ValueError, TypeError):
+                if isinstance(raw, dict):
+                    for cve, vals in raw.get("scores", {}).items():
+                        if isinstance(vals, list) and len(vals) == 2:
+                            scores[cve] = (float(vals[0]), float(vals[1]))
+                    missing_cached = set(raw.get("missing", []))
+        except (OSError, ValueError, TypeError, AttributeError):
             scores = {}
             missing_cached = set()
 
@@ -135,7 +139,8 @@ def fetch_epss(cves: list[str], refresh: bool = False) -> dict[str, tuple[float,
 
             fetched_any = True
             seen_in_batch: set[str] = set()
-            for entry in payload.get("data") or []:
+            entries = payload.get("data") if isinstance(payload, dict) else None
+            for entry in entries or []:
                 cve_id = str(entry.get("cve", "")).upper()
                 if not cve_id:
                     continue
@@ -184,6 +189,7 @@ def check_kernel_sync(running: str, installed: dict[str, str]) -> tuple[dict[str
         k: v
         for k, v in installed.items()
         if re.fullmatch(r"linux(|-lts|-zen|-hardened|-cachyos.*)", k)
+        and not any(s in k for s in ("-headers", "-docs", "-dbg", "-nvidia", "-zfs"))
     }
     if not kernels:
         return {}, False
@@ -262,7 +268,7 @@ def match_vulnerabilities(
                     vulnerable = True
 
             if vulnerable:
-                kev_hits = [c for c in cves if c in kev_cves]
+                kev_hits = [c for c in cves if c.upper() in kev_cves]
                 findings.append(
                     Finding(
                         package=pkg,
