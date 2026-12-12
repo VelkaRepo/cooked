@@ -1,0 +1,28 @@
+# Maintainer: VelkaRepo <https://github.com/VelkaRepo/cooked>
+pkgname=cooked
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Arch Linux vulnerability & CISA KEV/EPSS triage TUI"
+arch=('any')
+url="https://github.com/VelkaRepo/cooked"
+license=('MIT')
+depends=('python' 'python-rich' 'python-requests' 'pacman')
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+optdepends=('wl-clipboard: copy pacman remediation commands in TUI')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  PYTHONPATH=src python -m unittest discover -s tests -v
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+}
