@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import requests
@@ -82,10 +83,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--limit must be >= 1")
 
     use_tui = sys.stdout.isatty() and not args.plain and not args.as_json
-    status_console = Console(stderr=args.as_json or use_tui)
+    console = Console(stderr=args.as_json or use_tui)
 
     try:
-        with status_console.status(
+        with console.status(
             "[bold cyan]Scanning local packages & threat feeds...[/bold cyan]",
             spinner="dots",
         ):
@@ -94,13 +95,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cooked: scan failed: {exc}", file=sys.stderr)
         return 1
 
-    if args.patchable and not use_tui:
-        report.findings = [f for f in report.findings if f.fixed]
+    output_report = (
+        replace(report, findings=[f for f in report.findings if f.fixed])
+        if args.patchable and not use_tui
+        else report
+    )
 
     if args.export is not None:
         try:
             out_path = export_markdown(
-                report, None if args.export == "AUTO" else Path(args.export)
+                output_report, None if args.export == "AUTO" else Path(args.export)
             )
             print(f"Exported: {out_path}", file=sys.stderr)
         except OSError as exc:
@@ -108,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     if args.as_json:
-        print(json.dumps(report_to_dict(report), indent=2))
+        print(json.dumps(report_to_dict(output_report), indent=2))
     elif use_tui:
         report = run_tui(
             report,
@@ -117,6 +121,6 @@ def main(argv: list[str] | None = None) -> int:
             initial_filter="PATCHABLE" if args.patchable else "ALL",
         )
     else:
-        render_plain(Console(), report, limit=args.limit)
+        render_plain(console, output_report, limit=args.limit)
 
     return evaluate_exit_code(report, args.fail_on)

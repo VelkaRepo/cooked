@@ -545,6 +545,8 @@ def _tui_loop(
             if mode != "host" and visible:
                 cursor = len(visible) - 1
         elif ch == ord("c"):
+            if mode == "host":
+                continue
             if visible:
                 pkg = visible[cursor].package
                 _, msg = copy_to_clipboard(f"sudo pacman -Syu {pkg}")
@@ -552,6 +554,8 @@ def _tui_loop(
             else:
                 status_msg = "No finding selected to copy."
         elif ch == ord("C"):
+            if mode == "host":
+                continue
             pkgs = list(dict.fromkeys(f.package for f in visible if f.fixed is not None))
             if pkgs:
                 _, msg = copy_to_clipboard("sudo pacman -Syu " + " ".join(pkgs))

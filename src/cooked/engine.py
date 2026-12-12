@@ -71,9 +71,77 @@ def run_cmd(cmd: list[str]) -> str:
     return res.stdout.strip()
 
 
+def _alpm_vercmp_segment(a: str, b: str) -> int:
+    """Compare two ALPM version components (alphanumeric/non-alphanumeric segments)."""
+    ia, ib = 0, 0
+    la, lb = len(a), len(b)
+    while ia < la and ib < lb:
+        while ia < la and not a[ia].isalnum():
+            ia += 1
+        while ib < lb and not b[ib].isalnum():
+            ib += 1
+        if ia >= la or ib >= lb:
+            break
+        if a[ia].isdigit() != b[ib].isdigit():
+            return 1 if a[ia].isdigit() else -1
+        is_num = a[ia].isdigit()
+        ja, jb = ia, ib
+        while ja < la and (a[ja].isdigit() if is_num else a[ja].isalpha()):
+            ja += 1
+        while jb < lb and (b[jb].isdigit() if is_num else b[jb].isalpha()):
+            jb += 1
+        seg_a, seg_b = a[ia:ja], b[ib:jb]
+        if is_num:
+            na, nb = int(seg_a), int(seg_b)
+            if na != nb:
+                return 1 if na > nb else -1
+        else:
+            if seg_a != seg_b:
+                return 1 if seg_a > seg_b else -1
+        ia, ib = ja, jb
+    if ia == la and ib == lb:
+        return 0
+    if ia < la:
+        return -1 if a[ia].isalpha() else 1
+    return 1 if b[ib].isalpha() else -1
+
+
+def _alpm_vercmp(a: str, b: str) -> int:
+    """Pure-Python ALPM vercmp fallback when vercmp binary is unavailable."""
+    if a == b:
+        return 0
+
+    def _split(v: str) -> tuple[int, str, str | None]:
+        epoch = 0
+        if ":" in v:
+            ep, v = v.split(":", 1)
+            epoch = int(ep) if ep.isdigit() else 0
+        if "-" in v:
+            ver, rel = v.rsplit("-", 1)
+        else:
+            ver, rel = v, None
+        return epoch, ver, rel
+
+    ep_a, ver_a, rel_a = _split(a)
+    ep_b, ver_b, rel_b = _split(b)
+    if ep_a != ep_b:
+        return 1 if ep_a > ep_b else -1
+    cmp_v = _alpm_vercmp_segment(ver_a, ver_b)
+    if cmp_v != 0:
+        return cmp_v
+    if rel_a is None or rel_b is None:
+        return 0
+    return _alpm_vercmp_segment(rel_a, rel_b)
+
+
 def vercmp(a: str, b: str) -> int:
     out = run_cmd(["vercmp", a, b])
-    return int(out) if out else 0
+    if out:
+        try:
+            return int(out)
+        except ValueError:
+            pass
+    return _alpm_vercmp(a, b)
 
 
 def _fetch_json(
@@ -137,20 +205,26 @@ def fetch_epss(
     cache_path = cache_dir / "epss.json"
     scores: dict[str, tuple[float, float]] = {}
     missing_cached: set[str] = set()
+    stale_scores: dict[str, tuple[float, float]] = {}
 
-    if (offline or not refresh) and cache_path.exists():
+    if cache_path.exists():
         try:
             age = time.time() - cache_path.stat().st_mtime
-            if offline or age < CACHE_TTL_SEC:
-                raw = json.loads(cache_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    for cve, vals in raw.get("scores", {}).items():
-                        if isinstance(vals, list) and len(vals) == 2:
-                            scores[cve] = (float(vals[0]), float(vals[1]))
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                loaded_scores: dict[str, tuple[float, float]] = {}
+                for cve, vals in raw.get("scores", {}).items():
+                    if isinstance(vals, list) and len(vals) == 2:
+                        loaded_scores[cve] = (float(vals[0]), float(vals[1]))
+                if offline or (not refresh and age < CACHE_TTL_SEC):
+                    scores = loaded_scores
                     missing_cached = set(raw.get("missing", []))
+                elif not refresh:
+                    stale_scores = loaded_scores
         except (OSError, ValueError, TypeError, AttributeError):
             scores = {}
             missing_cached = set()
+            stale_scores = {}
 
     to_query = [] if offline else [c for c in unique_cves if c not in scores and c not in missing_cached]
     if to_query:
@@ -166,8 +240,10 @@ def fetch_epss(
                 )
                 resp.raise_for_status()
                 payload = resp.json()
-            except Exception:
-                # Graceful degradation: return whatever we already have
+            except (requests.RequestException, ValueError, OSError, RuntimeError):
+                # Graceful degradation: return whatever we already have or stale cache
+                if not fetched_any and stale_scores:
+                    scores = stale_scores
                 break
 
             fetched_any = True
@@ -229,8 +305,8 @@ def check_kernel_sync(running: str, installed: dict[str, str]) -> tuple[dict[str
     # Arch uname -r uses '-' before arch1-1, pacman -Q uses '.' (e.g. 7.3.6-arch1-2 vs 7.3.6.arch1-2)
     norm_running = running.replace("-", ".")
     synced = any(
-        ver.replace("-", ".") in norm_running or norm_running in ver.replace("-", ".")
-        for ver in kernels.values()
+        norm_running == norm_ver or norm_running.startswith(norm_ver + ".")
+        for norm_ver in (ver.replace("-", ".") for ver in kernels.values())
     )
     return kernels, not synced
 
