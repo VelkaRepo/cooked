@@ -21,6 +21,7 @@ from cooked.cli import evaluate_exit_code, main
 from cooked.engine import (
     Finding,
     ScanReport,
+    _apply_and_save_diff,
     _fetch_json,
     check_kernel_sync,
     compute_verdict,
@@ -29,9 +30,13 @@ from cooked.engine import (
     export_markdown,
     fetch_epss,
     fetch_json_cached,
+    filter_ignored_findings,
     get_exposed_listeners,
     get_failed_units,
     get_qkk_issues,
+    get_repo_upgrades,
+    get_stale_libs,
+    load_ignore_set,
     match_vulnerabilities,
     sort_findings,
     vercmp,
@@ -396,6 +401,49 @@ class TestHostChecks(unittest.TestCase):
         with mock.patch("cooked.engine.subprocess.run", side_effect=FileNotFoundError):
             self.assertEqual(get_qkk_issues(), [])
 
+    def test_get_stale_libs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = Path(tmpdir)
+            (proc / "self").mkdir()
+            p1 = proc / "123"
+            p1.mkdir()
+            (p1 / "comm").write_text("sshd\n", encoding="utf-8")
+            (p1 / "maps").write_text(
+                "7f00-7f01 r-xp 0000 00:00 1 /usr/lib/libssl.so.3 (deleted)\n"
+                "7f02-7f03 r-xp 0000 00:00 2 /usr/lib/libssl.so.3 (deleted)\n"
+                "7f04-7f05 r-xp 0000 00:00 3 /usr/lib/libc.so.6\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(get_stale_libs(proc), [("sshd", "libssl.so.3")])
+
+    @mock.patch("cooked.engine.run_cmd")
+    def test_get_repo_upgrades(self, mock_run: mock.Mock) -> None:
+        mock_run.return_value = "openssl 3.0.1-1 -> 3.0.2-1\nbadline\n"
+        self.assertEqual(get_repo_upgrades(), {"openssl": "3.0.2-1"})
+
+    def test_ignore_and_diff_tracking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "ignore"
+            cfg.write_text("# comment\navg-1\n", encoding="utf-8")
+            ignores = load_ignore_set(["CVE-2025-2222,avg-3"], ignore_path=cfg)
+            self.assertEqual(ignores, {"AVG-1", "CVE-2025-2222", "AVG-3"})
+
+            f1 = _make_finding(package="a", avg="AVG-1", cves=["CVE-2025-1111"])
+            f2 = _make_finding(package="b", avg="AVG-2", cves=["CVE-2025-2222"])
+            f3 = _make_finding(package="c", avg="AVG-9", cves=["CVE-2025-9999"])
+            self.assertEqual(filter_ignored_findings([f1, f2, f3], ignores), [f3])
+
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir}):
+                r1 = _make_report(findings=[f1], score=85)
+                _apply_and_save_diff(r1, diff=False)
+                self.assertIsNone(r1.score_delta)
+
+                r2 = _make_report(findings=[f1, f3], score=70)
+                _apply_and_save_diff(r2, diff=True)
+                self.assertEqual(r2.score_delta, -15)
+                self.assertFalse(f1.is_new)
+                self.assertTrue(f3.is_new)
+
 
 class TestVerdictCalibration(unittest.TestCase):
     def test_chill_and_unfixed_noise_cap(self) -> None:
@@ -575,6 +623,28 @@ class TestCliAndExitCodes(unittest.TestCase):
             rc = main(["--json", "--patchable", "--fail-on", "kev"])
         self.assertEqual(rc, 2)
         self.assertEqual(json.loads(kev_out.getvalue())["findings"], [])
+
+        # --ignore and --diff forwarded to run_scan
+        diff_report = _make_report(findings=[_make_finding(package="openssl")], verdict="WARM", score=80)
+        diff_report.score_delta = -5
+        diff_report.stale_libs = [("sshd", "libssl.so.3")]
+        diff_report.findings[0].is_new = True
+        diff_report.findings[0].repo_sync = True
+        diff_out = io.StringIO()
+        with (
+            mock.patch("cooked.cli.run_scan", return_value=diff_report) as mock_scan,
+            redirect_stdout(diff_out),
+        ):
+            rc = main(["--json", "--ignore", "AVG-1", "--diff"])
+        self.assertEqual(rc, 0)
+        mock_scan.assert_called_once_with(
+            refresh=False, deep=False, offline=False, ignores={"AVG-1"}, diff=True
+        )
+        parsed_diff = json.loads(diff_out.getvalue())
+        self.assertEqual(parsed_diff["score_delta"], -5)
+        self.assertEqual(parsed_diff["stale_libs"], [["sshd", "libssl.so.3"]])
+        self.assertTrue(parsed_diff["findings"][0]["is_new"])
+        self.assertTrue(parsed_diff["findings"][0]["repo_sync"])
 
 
 class TestExportClipboardAndHelpers(unittest.TestCase):
