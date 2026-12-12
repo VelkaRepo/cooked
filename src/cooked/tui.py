@@ -570,7 +570,6 @@ def _tui_loop(
             stdscr.refresh()
             try:
                 report = run_scan(refresh=True, deep=deep, offline=False)
-                report.stale_cache = False
                 cursor = 0
                 scroll = 0
                 if mode == "detail":
