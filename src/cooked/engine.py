@@ -54,6 +54,7 @@ class ScanReport:
     qkk_issues: list[str]
     verdict: str  # CHILL | WARM | COOKED
     score: int
+    stale_cache: bool = False
 
 
 def get_cache_dir() -> Path:
@@ -75,26 +76,58 @@ def vercmp(a: str, b: str) -> int:
     return int(out) if out else 0
 
 
-def fetch_json_cached(url: str, cache_name: str, refresh: bool = False) -> Any:
+def _fetch_json(
+    url: str, cache_name: str, refresh: bool = False, offline: bool = False
+) -> tuple[Any, bool]:
+    """Fetch JSON feed with 1h cache, offline mode, and stale-cache fallback."""
     cache_dir = get_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / cache_name
-    if not refresh and cache_path.exists():
+
+    def _read_cache() -> tuple[Any, bool] | None:
+        if not cache_path.exists():
+            return None
         try:
             age = time.time() - cache_path.stat().st_mtime
-            if age < CACHE_TTL_SEC:
-                return json.loads(cache_path.read_text(encoding="utf-8"))
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            return data, age >= CACHE_TTL_SEC
         except (OSError, ValueError):
-            pass
+            return None
 
-    resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20)
-    resp.raise_for_status()
-    data = resp.json()
-    cache_path.write_text(json.dumps(data), encoding="utf-8")
+    if offline:
+        cached = _read_cache()
+        if cached is None:
+            raise RuntimeError(f"Offline mode: missing cache {cache_path}")
+        return cached
+
+    if not refresh:
+        cached = _read_cache()
+        if cached is not None and not cached[1]:
+            return cached
+
+    try:
+        resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        cache_path.write_text(json.dumps(data), encoding="utf-8")
+        return data, False
+    except requests.RequestException:
+        cached = _read_cache()
+        if cached is not None:
+            return cached[0], True
+        raise
+
+
+def fetch_json_cached(
+    url: str, cache_name: str, refresh: bool = False, offline: bool = False
+) -> Any:
+    data, _ = _fetch_json(url, cache_name, refresh=refresh, offline=offline)
     return data
 
 
-def fetch_epss(cves: list[str], refresh: bool = False) -> dict[str, tuple[float, float]]:
+def fetch_epss(
+    cves: list[str], refresh: bool = False, offline: bool = False
+) -> dict[str, tuple[float, float]]:
     """Fetch EPSS (score, percentile) for matched CVEs in batches of 100 with 1h cache."""
     unique_cves = sorted({c.upper() for c in cves if c and c.upper().startswith("CVE-")})
     if not unique_cves:
@@ -105,10 +138,10 @@ def fetch_epss(cves: list[str], refresh: bool = False) -> dict[str, tuple[float,
     scores: dict[str, tuple[float, float]] = {}
     missing_cached: set[str] = set()
 
-    if not refresh and cache_path.exists():
+    if (offline or not refresh) and cache_path.exists():
         try:
             age = time.time() - cache_path.stat().st_mtime
-            if age < CACHE_TTL_SEC:
+            if offline or age < CACHE_TTL_SEC:
                 raw = json.loads(cache_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     for cve, vals in raw.get("scores", {}).items():
@@ -119,7 +152,7 @@ def fetch_epss(cves: list[str], refresh: bool = False) -> dict[str, tuple[float,
             scores = {}
             missing_cached = set()
 
-    to_query = [c for c in unique_cves if c not in scores and c not in missing_cached]
+    to_query = [] if offline else [c for c in unique_cves if c not in scores and c not in missing_cached]
     if to_query:
         fetched_any = False
         for i in range(0, len(to_query), EPSS_BATCH_SIZE):
@@ -352,18 +385,22 @@ def compute_verdict(
     return "CHILL", score
 
 
-def run_scan(refresh: bool = False, deep: bool = False) -> ScanReport:
+def run_scan(refresh: bool = False, deep: bool = False, offline: bool = False) -> ScanReport:
     installed = get_installed_packages()
     running_k = platform.release()
     kernels, k_mismatch = check_kernel_sync(running_k, installed)
 
-    arch_sec = fetch_json_cached(ARCH_SEC_URL, "arch_sec.json", refresh=refresh)
-    kev_data = fetch_json_cached(CISA_KEV_URL, "cisa_kev.json", refresh=refresh)
+    arch_sec, sec_stale = _fetch_json(
+        ARCH_SEC_URL, "arch_sec.json", refresh=refresh, offline=offline
+    )
+    kev_data, kev_stale = _fetch_json(
+        CISA_KEV_URL, "cisa_kev.json", refresh=refresh, offline=offline
+    )
     kev_cves = {v["cveID"] for v in kev_data.get("vulnerabilities", []) if "cveID" in v}
 
     findings = match_vulnerabilities(installed, arch_sec, kev_cves)
     matched_cves = [cve for f in findings for cve in f.cves]
-    epss_map = fetch_epss(matched_cves, refresh=refresh)
+    epss_map = fetch_epss(matched_cves, refresh=refresh, offline=offline)
     if epss_map:
         enrich_findings_epss(findings, epss_map)
 
@@ -385,6 +422,7 @@ def run_scan(refresh: bool = False, deep: bool = False) -> ScanReport:
         qkk_issues=qkk,
         verdict=verdict,
         score=score,
+        stale_cache=sec_stale or kev_stale,
     )
 
 
@@ -459,6 +497,7 @@ def export_markdown(report: ScanReport, path: Path | None = None) -> Path:
             lines.append(f"  - `{issue}`")
 
     lines.append("")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
 

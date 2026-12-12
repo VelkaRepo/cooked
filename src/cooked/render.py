@@ -39,6 +39,7 @@ def report_to_dict(report: ScanReport) -> dict[str, Any]:
         "kev_catalog_ver": report.kev_catalog_ver,
         "verdict": report.verdict,
         "score": report.score,
+        "stale_cache": report.stale_cache,
         "exposed_ports": [list(p) for p in report.exposed_ports],
         "failed_units": list(report.failed_units),
         "qkk_issues": list(report.qkk_issues),
@@ -68,8 +69,10 @@ def render_plain(console: Console, report: ScanReport, limit: int = 15) -> None:
 
     header = Text()
     header.append(f"VERDICT: {report.verdict} ", style=badge_style)
-    header.append(f"({report.score}/100) ", style="bold white")
-    header.append(f"• {quip}\n", style="dim white")
+    header.append(f"({report.score}/100)", style="bold white")
+    if report.stale_cache:
+        header.append(" [STALE CACHE]", style="bold yellow")
+    header.append(f" • {quip}\n", style="dim white")
     header.append(
         f"Host: {report.hostname} | Kernel: {report.running_kernel} ({kernel_state}) | "
         f"Pkgs: {report.pkg_count} | KEV: {kev_hits} ({report.kev_catalog_ver})",

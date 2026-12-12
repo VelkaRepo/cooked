@@ -91,9 +91,12 @@ def _draw_header(win: Any, report: ScanReport, width: int) -> int:
 
     # Line 0: Title + Verdict badge
     title = "COOKED? // ARCH SOC RADAR"
+    stale_tag = " [STALE CACHE]" if report.stale_cache else ""
     badge = f" [{report.verdict} {report.score}/100] "
     _safe_addstr(win, 0, 0, title, curses.A_BOLD | curses.color_pair(CP_CYAN))
-    badge_x = min(len(title) + 2, max(0, width - len(badge) - 1))
+    if stale_tag:
+        _safe_addstr(win, 0, len(title), stale_tag, curses.A_BOLD | curses.color_pair(CP_YELLOW))
+    badge_x = min(len(title) + len(stale_tag) + 2, max(0, width - len(badge) - 1))
     _safe_addstr(win, 0, badge_x, badge, _verdict_attr(report.verdict) | curses.A_REVERSE)
 
     # Line 1: Host, kernel, packages, KEV

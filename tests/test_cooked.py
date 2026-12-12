@@ -21,6 +21,7 @@ from cooked.cli import evaluate_exit_code, main
 from cooked.engine import (
     Finding,
     ScanReport,
+    _fetch_json,
     check_kernel_sync,
     compute_verdict,
     copy_to_clipboard,
@@ -268,6 +269,37 @@ class TestKevEpssAndSorting(unittest.TestCase):
                     self.assertEqual(data, {"ok": True})
                     self.assertEqual(mock_get.call_count, 1)
 
+    def test_fetch_json_offline_and_stale_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": tmpdir}):
+                with self.assertRaises(RuntimeError):
+                    _fetch_json("https://example.test/feed.json", "feed.json", offline=True)
+
+                cache_dir = Path(tmpdir) / "cooked-radar"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_file = cache_dir / "feed.json"
+                cache_file.write_text('{"cached": 1}', encoding="utf-8")
+                old_ts = time.time() - 7200
+                os.utime(cache_file, (old_ts, old_ts))
+
+                # Offline allows stale cache without HTTP calls
+                with mock.patch(
+                    "cooked.engine.requests.get", side_effect=AssertionError("should not fetch")
+                ):
+                    data, stale = _fetch_json(
+                        "https://example.test/feed.json", "feed.json", offline=True
+                    )
+                    self.assertEqual(data, {"cached": 1})
+                    self.assertTrue(stale)
+
+                # Network failure falls back to stale cache
+                with mock.patch(
+                    "cooked.engine.requests.get", side_effect=requests.ConnectionError("down")
+                ):
+                    data, stale = _fetch_json("https://example.test/feed.json", "feed.json")
+                    self.assertEqual(data, {"cached": 1})
+                    self.assertTrue(stale)
+
 
 class TestHostChecks(unittest.TestCase):
     def test_check_kernel_sync_variants(self) -> None:
@@ -460,6 +492,50 @@ class TestCliAndExitCodes(unittest.TestCase):
         with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
             main(["--plain", "--limit", "0"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_main_offline_patchable_and_export(self) -> None:
+        patchable_f = _make_finding(package="openssl", fixed="3.0.1-1", severity="High")
+        unfixed_f = _make_finding(package="curl", fixed=None, severity="Medium")
+        report = ScanReport(
+            hostname="archbox",
+            running_kernel="6.12.1-arch1-1",
+            installed_kernels={"linux": "6.12.1.arch1-1"},
+            kernel_mismatch=False,
+            pkg_count=512,
+            kev_catalog_ver="2026.01.01",
+            findings=[patchable_f, unfixed_f],
+            exposed_ports=[],
+            failed_units=[],
+            qkk_issues=[],
+            verdict="WARM",
+            score=85,
+            stale_cache=True,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_file = Path(tmpdir) / "out.md"
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch("cooked.cli.run_scan", return_value=report) as mock_scan,
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                rc = main(["--json", "--offline", "--patchable", "--export", str(export_file)])
+            self.assertEqual(rc, 0)
+            mock_scan.assert_called_once_with(refresh=False, deep=False, offline=True)
+            parsed = json.loads(out.getvalue())
+            self.assertTrue(parsed["stale_cache"])
+            self.assertEqual(parsed["verdict"], "WARM")
+            self.assertEqual(parsed["score"], 85)
+            self.assertEqual([f["package"] for f in parsed["findings"]], ["openssl"])
+            self.assertTrue(export_file.exists())
+            self.assertIn("Exported:", err.getvalue())
+
+        # --plain surfaces [STALE CACHE]
+        plain_out = io.StringIO()
+        with mock.patch("cooked.cli.run_scan", return_value=report), redirect_stdout(plain_out):
+            main(["--plain"])
+        self.assertIn("[STALE CACHE]", plain_out.getvalue())
 
 
 class TestExportClipboardAndHelpers(unittest.TestCase):

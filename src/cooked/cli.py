@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 import requests
 from rich.console import Console
 
 from cooked import __version__
-from cooked.engine import ScanReport, run_scan
+from cooked.engine import ScanReport, export_markdown, run_scan
 from cooked.render import render_plain, report_to_dict
 from cooked.tui import run_tui
 
@@ -47,6 +48,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--refresh", action="store_true", help="Bypass 1h feed cache")
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Use cached threat feeds only (allow stale cache)",
+    )
+    parser.add_argument(
+        "--patchable",
+        action="store_true",
+        help="Show only findings with an upstream fix",
+    )
+    parser.add_argument(
+        "--export",
+        nargs="?",
+        const="AUTO",
+        default=None,
+        metavar="PATH",
+        help="Export Markdown triage report (optional path)",
+    )
+    parser.add_argument(
         "--deep", action="store_true", help="Include slow pacman -Qkk integrity check"
     )
     parser.add_argument(
@@ -70,10 +89,23 @@ def main(argv: list[str] | None = None) -> int:
             "[bold cyan]Scanning local packages & threat feeds...[/bold cyan]",
             spinner="dots",
         ):
-            report = run_scan(refresh=args.refresh, deep=args.deep)
-    except (requests.RequestException, ValueError, OSError) as exc:
+            report = run_scan(refresh=args.refresh, deep=args.deep, offline=args.offline)
+    except (requests.RequestException, ValueError, OSError, RuntimeError) as exc:
         print(f"cooked: scan failed: {exc}", file=sys.stderr)
         return 1
+
+    if args.patchable:
+        report.findings = [f for f in report.findings if f.fixed]
+
+    if args.export is not None:
+        try:
+            out_path = export_markdown(
+                report, None if args.export == "AUTO" else Path(args.export)
+            )
+            print(f"Exported: {out_path}", file=sys.stderr)
+        except OSError as exc:
+            print(f"cooked: export failed: {exc}", file=sys.stderr)
+            return 1
 
     if args.as_json:
         print(json.dumps(report_to_dict(report), indent=2))
