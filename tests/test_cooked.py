@@ -6,6 +6,7 @@ import curses
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -23,6 +24,7 @@ from cooked.engine import (
     ScanReport,
     _apply_and_save_diff,
     _fetch_json,
+    append_ignore_entry,
     check_kernel_sync,
     compute_verdict,
     copy_to_clipboard,
@@ -185,6 +187,21 @@ class TestVersionMatching(unittest.TestCase):
         self.assertEqual(vercmp("1:1.0-1", "2.0-1"), 1)
         self.assertEqual(vercmp("1.0a-1", "1.0-1"), -1)
         self.assertEqual(vercmp("1.0.0-1", "1.0.0-1"), 0)
+
+    @unittest.skipUnless(shutil.which("vercmp"), "vercmp binary not installed")
+    def test_alpm_vercmp_parity_with_vercmp_binary(self) -> None:
+        pairs = [
+            ("1:1.0~rc1-1", "1:1.0-1"),
+            ("1:1.0-1", "2.0-1"),
+            ("2.0a-1", "2.0-1"),
+            ("1.0.1-1", "1.0.1-2"),
+            ("1.0.0-1", "1.0.0-1"),
+            ("6.12.1.arch1-1", "6.12.1.arch1-10"),
+        ]
+        for a, b in pairs:
+            with self.subTest(a=a, b=b):
+                expected = int(subprocess.check_output(["vercmp", a, b], text=True).strip())
+                self.assertEqual(vercmp(a, b), expected)
 
 
 class TestKevEpssAndSorting(unittest.TestCase):
@@ -444,6 +461,13 @@ class TestHostChecks(unittest.TestCase):
                 self.assertFalse(f1.is_new)
                 self.assertTrue(f3.is_new)
 
+    def test_append_ignore_entry_deduplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "cooked" / "ignore"
+            append_ignore_entry("AVG-10", "openssl CVE-2025-1", path=cfg)
+            append_ignore_entry("avg-10", "dup", path=cfg)
+            self.assertEqual(cfg.read_text(encoding="utf-8"), "AVG-10  # openssl CVE-2025-1\n")
+
 
 class TestVerdictCalibration(unittest.TestCase):
     def test_chill_and_unfixed_noise_cap(self) -> None:
@@ -471,6 +495,13 @@ class TestVerdictCalibration(unittest.TestCase):
         # High EPSS (>= 0.5) on patchable adds -10 on top of High (-15)
         v, s = compute_verdict([_make_finding(severity="High", epss=0.6)], False, [], [], [])
         self.assertEqual((v, s), ("WARM", 75))
+
+        # Stale in-memory libs -> WARM and capped at -10
+        v, s = compute_verdict([], False, [], [], [], [("sshd", "libssl.so.3")])
+        self.assertEqual((v, s), ("WARM", 98))
+        many_stale = [(f"p{i}", f"lib{i}.so") for i in range(8)]
+        v, s = compute_verdict([], False, [], [], [], many_stale)
+        self.assertEqual((v, s), ("WARM", 90))
 
     def test_cooked_overrides_and_clamping(self) -> None:
         # KEV override even with score >= 50
@@ -795,6 +826,7 @@ class TestExportClipboardAndHelpers(unittest.TestCase):
             mock.patch("cooked.tui.curses.has_colors", return_value=False),
             mock.patch("cooked.tui.curses.curs_set"),
             mock.patch("cooked.tui.copy_to_clipboard", return_value=(True, "Copied")) as mock_clip,
+            mock.patch("cooked.tui.append_ignore_entry") as mock_ignore,
             mock.patch("cooked.tui.run_scan", return_value=refreshed) as mock_scan,
         ):
             # Host pane renders exact fields without raising
@@ -811,7 +843,7 @@ class TestExportClipboardAndHelpers(unittest.TestCase):
             help_line = win.addstr.call_args_list[-1].args[2]
             self.assertEqual(len(help_line), 79)  # padded to width - 1
 
-            # Keybind flow: f (cycle), / + 'curl' + Enter, Esc (clear), h, c (ignored in host), Esc, C (bulk copy), r, q
+            # Keybind flow: f (cycle), / + 'curl' + Enter, Esc (clear), h, c/i (ignored in host), Esc, i (ignore), C (bulk copy), r, q
             win.getch.side_effect = [
                 ord("f"),
                 ord("/"),
@@ -823,16 +855,43 @@ class TestExportClipboardAndHelpers(unittest.TestCase):
                 27,
                 ord("h"),
                 ord("c"),
+                ord("i"),
                 27,
+                ord("i"),
                 ord("C"),
                 ord("r"),
                 ord("q"),
             ]
             out = _tui_loop(win, report, deep=False, offline=True, initial_filter="ALL")
 
+        mock_ignore.assert_called_once_with("AVG-1000", "openssl CVE-2025-0001")
         mock_clip.assert_called_once_with("sudo pacman -Syu openssl")
         mock_scan.assert_called_once_with(refresh=True, deep=False, offline=False)
         self.assertEqual(out, refreshed)
+
+    def test_tui_resize_and_narrow_detail_render(self) -> None:
+        win = mock.Mock()
+        win.getmaxyx.return_value = (20, 60)
+        report = _make_report(
+            findings=[
+                _make_finding(
+                    package="openssl",
+                    fixed="3.0.1-1",
+                    severity="Critical",
+                    cves=["CVE-2025-0001", "CVE-2025-0002"],
+                    kev_cves=["CVE-2025-0001"],
+                    epss=0.75,
+                )
+            ]
+        )
+        with (
+            mock.patch("cooked.tui.curses.color_pair", return_value=0),
+            mock.patch("cooked.tui.curses.has_colors", return_value=False),
+            mock.patch("cooked.tui.curses.curs_set"),
+        ):
+            win.getch.side_effect = [curses.KEY_RESIZE, 10, curses.KEY_RESIZE, 27, ord("q")]
+            out = _tui_loop(win, report, deep=False, offline=False, initial_filter="ALL")
+        self.assertEqual(out, report)
 
 
 if __name__ == "__main__":
