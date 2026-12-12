@@ -26,6 +26,12 @@ cd cooked
 pipx install .
 ```
 
+Or build an Arch package with `contrib/PKGBUILD`:
+
+```bash
+makepkg -si -p contrib/PKGBUILD
+```
+
 Or run directly from source without installing:
 
 ```bash
@@ -90,6 +96,7 @@ Exit codes: `0` pass, `1` scan/network error, `2` verdict/policy threshold trigg
 | `Esc` | Close active pane or clear search |
 | `c` | Copy `sudo pacman -Syu <pkg>` for selected finding (`wl-copy`) |
 | `C` | Copy `sudo pacman -Syu <pkgs...>` for all visible patchable findings |
+| `i` | Append selected AVG to `~/.config/cooked/ignore` and recompute verdict |
 | `e` | Export Markdown SOC triage report to current directory |
 | `r` | Refresh threat feeds and rescan |
 | `q` | Quit |
