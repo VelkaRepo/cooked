@@ -6,9 +6,9 @@
 
 ## Features
 
-- **Threat-feed triage**: Matches `pacman -Q` via `vercmp` against [Arch Security Tracker](https://security.archlinux.org/json), cross-checks [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), and batches [FIRST EPSS](https://www.first.org/epss/) lookups (100 CVEs/request) with a 1-hour XDG cache (`$XDG_CACHE_HOME/cooked-radar`).
+- **Threat-feed triage**: Matches `pacman -Q` (plus `pacman -Qu` repo-sync `[SYNCED]`/`[S]` status) against [Arch Security Tracker](https://security.archlinux.org/json), cross-checks [CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), and batches [FIRST EPSS](https://www.first.org/epss/) lookups (100 CVEs/request) with a 1-hour XDG cache (`$XDG_CACHE_HOME/cooked-radar`). Supports `--ignore` / `~/.config/cooked/ignore` suppression and `--diff` (`[NEW]` + score delta).
 - **Deterministic priority**: Sorts findings by KEV hits first, patchable packages next, max EPSS descending, severity descending, then package name.
-- **Host posture checks**: Running vs. installed kernel sync (`linux`, `linux-lts`, `linux-zen`, `linux-hardened`, `linux-cachyos*`), wildcard listening sockets (`ss -tulnpH`), failed systemd units (`systemctl --failed`), and optional package integrity (`pacman -Qkk` via `--deep`).
+- **Host posture checks**: Running vs. installed kernel sync (`linux`, `linux-lts`, `linux-zen`, `linux-hardened`, `linux-cachyos*`), stale in-memory `.so` libs (`/proc/*/maps` `(deleted)`), wildcard listening sockets (`ss -tulnpH`), failed systemd units (`systemctl --failed`), and optional package integrity (`pacman -Qkk` via `--deep`).
 - **Interactive TUI + CI-ready CLI**: Zero-dependency `curses` TUI when attached to a TTY, or `--plain` / `--json` output with `--fail-on` exit code `2` for scripts and cron/hooks.
 
 ## Requirements
@@ -70,6 +70,8 @@ cooked --plain --fail-on high
 | `--patchable` | Show only findings with an upstream fix |
 | `--export [PATH]` | Export Markdown triage report (optional output path) |
 | `--deep` | Include `pacman -Qkk` package file integrity check |
+| `--ignore ID` | Suppress AVG or CVE ID (repeatable; also reads `~/.config/cooked/ignore`) |
+| `--diff` | Compare against last cached scan and tag `[NEW]` findings + score delta |
 | `--limit N` | Max CVE rows shown in `--plain` output (default: `15`) |
 | `--version` | Show version and exit |
 
@@ -83,7 +85,7 @@ Exit codes: `0` pass, `1` scan/network error, `2` verdict/policy threshold trigg
 | `g` / `G` | Jump to top / bottom |
 | `f` | Cycle filter (`ALL` → `PATCHABLE` → `HIGH+`) |
 | `/` | Live search by package, AVG, or CVE (`Enter` confirm, `Esc` clear) |
-| `h` | Toggle host posture pane (kernels, sockets, failed units, `-Qkk`) |
+| `h` | Toggle host posture pane (kernels, stale `.so` libs, sockets, failed units, `-Qkk`) |
 | `Enter` | Toggle finding detail pane (AVG URL, KEV, per-CVE EPSS, fix command) |
 | `Esc` | Close active pane or clear search |
 | `c` | Copy `sudo pacman -Syu <pkg>` for selected finding (`wl-copy`) |
