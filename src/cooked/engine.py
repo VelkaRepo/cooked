@@ -38,6 +38,8 @@ class Finding:
     epss: float | None = None
     epss_percentile: float | None = None
     cve_epss: dict[str, float] = field(default_factory=dict)
+    repo_sync: bool = False
+    is_new: bool = False
 
 
 @dataclass
@@ -55,6 +57,8 @@ class ScanReport:
     verdict: str  # CHILL | WARM | COOKED
     score: int
     stale_cache: bool = False
+    stale_libs: list[tuple[str, str]] = field(default_factory=list)
+    score_delta: int | None = None
 
 
 def get_cache_dir() -> Path:
@@ -135,12 +139,6 @@ def _alpm_vercmp(a: str, b: str) -> int:
 
 
 def vercmp(a: str, b: str) -> int:
-    out = run_cmd(["vercmp", a, b])
-    if out:
-        try:
-            return int(out)
-        except ValueError:
-            pass
     return _alpm_vercmp(a, b)
 
 
@@ -293,6 +291,56 @@ def get_installed_packages() -> dict[str, str]:
     return pkgs
 
 
+def get_repo_upgrades() -> dict[str, str]:
+    """Return pending repo upgrade pkg -> target_ver from pacman -Qu."""
+    out = run_cmd(["pacman", "-Qu"])
+    upgrades: dict[str, str] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[2] == "->":
+            upgrades[parts[0]] = parts[3]
+    return upgrades
+
+
+def get_ignore_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    cfg_root = Path(base) if base else Path.home() / ".config"
+    return cfg_root / "cooked" / "ignore"
+
+
+def load_ignore_set(
+    cli_ignores: list[str] | None = None, ignore_path: Path | None = None
+) -> set[str]:
+    """Load AVG/CVE ignore IDs from ~/.config/cooked/ignore and --ignore flags."""
+    ignores: set[str] = set()
+    path = ignore_path or get_ignore_path()
+    if path.exists():
+        try:
+            for raw_line in path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.split("#", 1)[0].strip()
+                if line:
+                    ignores.add(line.upper())
+        except OSError:
+            pass
+    for item in cli_ignores or []:
+        for token in item.split(","):
+            tok = token.strip().upper()
+            if tok:
+                ignores.add(tok)
+    return ignores
+
+
+def filter_ignored_findings(findings: list[Finding], ignores: set[str]) -> list[Finding]:
+    """Suppress findings matching any ignored AVG or CVE ID."""
+    if not ignores:
+        return findings
+    return [
+        f
+        for f in findings
+        if f.avg.upper() not in ignores and not any(c.upper() in ignores for c in f.cves)
+    ]
+
+
 def check_kernel_sync(running: str, installed: dict[str, str]) -> tuple[dict[str, str], bool]:
     kernels = {
         k: v
@@ -428,6 +476,49 @@ def get_qkk_issues() -> list[str]:
     return issues[:20]
 
 
+def get_stale_libs(proc_root: Path = Path("/proc")) -> list[tuple[str, str]]:
+    """Scan /proc/<pid>/maps for deleted .so binaries held in memory."""
+    seen: set[tuple[str, str]] = set()
+    results: list[tuple[str, str]] = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for pid_dir in entries:
+        if not pid_dir.name.isdigit():
+            continue
+        try:
+            text = (pid_dir / "maps").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        proc_name: str | None = None
+        for line in text.splitlines():
+            if "(deleted)" not in line or ".so" not in line:
+                continue
+            parts = line.split()
+            if len(parts) < 6:
+                continue
+            lib_path = parts[5]
+            if ".so" not in lib_path:
+                continue
+            lib_name = Path(lib_path).name
+            if proc_name is None:
+                try:
+                    proc_name = (
+                        (pid_dir / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                        or pid_dir.name
+                    )
+                except OSError:
+                    proc_name = pid_dir.name
+            key = (proc_name, lib_name)
+            if key not in seen:
+                seen.add(key)
+                results.append(key)
+                if len(results) >= 20:
+                    return results
+    return results
+
+
 def compute_verdict(
     findings: list[Finding],
     kernel_mismatch: bool,
@@ -461,8 +552,52 @@ def compute_verdict(
     return "CHILL", score
 
 
-def run_scan(refresh: bool = False, deep: bool = False, offline: bool = False) -> ScanReport:
+def _apply_and_save_diff(report: ScanReport, diff: bool) -> None:
+    """Compare against last.json if diff=True, then persist current scan baseline."""
+    cache_dir = get_cache_dir()
+    last_path = cache_dir / "last.json"
+    if diff and last_path.exists():
+        try:
+            prev = json.loads(last_path.read_text(encoding="utf-8"))
+            if isinstance(prev, dict):
+                prev_score = prev.get("score")
+                if isinstance(prev_score, int):
+                    report.score_delta = report.score - prev_score
+                prev_keys = {
+                    (str(item[0]), str(item[1]))
+                    for item in prev.get("findings", [])
+                    if isinstance(item, list) and len(item) >= 2
+                }
+                for f in report.findings:
+                    if (f.package, f.avg) not in prev_keys:
+                        f.is_new = True
+        except (OSError, ValueError, TypeError):
+            pass
+
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        last_path.write_text(
+            json.dumps(
+                {
+                    "score": report.score,
+                    "findings": [[f.package, f.avg] for f in report.findings],
+                }
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def run_scan(
+    refresh: bool = False,
+    deep: bool = False,
+    offline: bool = False,
+    ignores: set[str] | None = None,
+    diff: bool = False,
+) -> ScanReport:
     installed = get_installed_packages()
+    repo_upgrades = get_repo_upgrades()
     running_k = platform.release()
     kernels, k_mismatch = check_kernel_sync(running_k, installed)
 
@@ -475,6 +610,14 @@ def run_scan(refresh: bool = False, deep: bool = False, offline: bool = False) -
     kev_cves = {v["cveID"] for v in kev_data.get("vulnerabilities", []) if "cveID" in v}
 
     findings = match_vulnerabilities(installed, arch_sec, kev_cves)
+    if ignores:
+        findings = filter_ignored_findings(findings, ignores)
+
+    for f in findings:
+        target_ver = repo_upgrades.get(f.package)
+        if target_ver and f.fixed and vercmp(target_ver, f.fixed) >= 0:
+            f.repo_sync = True
+
     matched_cves = [cve for f in findings for cve in f.cves]
     epss_map = fetch_epss(matched_cves, refresh=refresh, offline=offline)
     if epss_map:
@@ -483,9 +626,10 @@ def run_scan(refresh: bool = False, deep: bool = False, offline: bool = False) -
     exposed = get_exposed_listeners()
     failed = get_failed_units()
     qkk = get_qkk_issues() if deep else []
+    stale_libs = get_stale_libs()
 
     verdict, score = compute_verdict(findings, k_mismatch, exposed, failed, qkk)
-    return ScanReport(
+    report = ScanReport(
         hostname=platform.node(),
         running_kernel=running_k,
         installed_kernels=kernels,
@@ -499,7 +643,10 @@ def run_scan(refresh: bool = False, deep: bool = False, offline: bool = False) -
         verdict=verdict,
         score=score,
         stale_cache=sec_stale or kev_stale,
+        stale_libs=stale_libs,
     )
+    _apply_and_save_diff(report, diff=diff)
+    return report
 
 
 def export_markdown(report: ScanReport, path: Path | None = None) -> Path:

@@ -39,10 +39,12 @@ def report_to_dict(report: ScanReport) -> dict[str, Any]:
         "kev_catalog_ver": report.kev_catalog_ver,
         "verdict": report.verdict,
         "score": report.score,
+        "score_delta": report.score_delta,
         "stale_cache": report.stale_cache,
         "exposed_ports": [list(p) for p in report.exposed_ports],
         "failed_units": list(report.failed_units),
         "qkk_issues": list(report.qkk_issues),
+        "stale_libs": [list(s) for s in report.stale_libs],
         "findings": [asdict(f) for f in report.findings],
     }
 
@@ -70,6 +72,9 @@ def render_plain(console: Console, report: ScanReport, limit: int = 15) -> None:
     header = Text()
     header.append(f"VERDICT: {report.verdict} ", style=badge_style)
     header.append(f"({report.score}/100)", style="bold white")
+    if report.score_delta is not None:
+        delta_style = "green" if report.score_delta > 0 else ("red" if report.score_delta < 0 else "dim")
+        header.append(f" [{report.score_delta:+d}]", style=delta_style)
     if report.stale_cache:
         header.append(" [STALE CACHE]", style="bold yellow")
     header.append(f" • {quip}\n", style="dim white")
@@ -107,9 +112,13 @@ def render_plain(console: Console, report: ScanReport, limit: int = 15) -> None:
             sev_txt = Text(f.severity, style=SEV_COLORS.get(f.severity, "white"))
             epss_txt = _format_epss(f.epss)
             ver_txt = f"{f.installed} → {f.fixed or 'unfixed'}"
+            if f.repo_sync:
+                ver_txt += " [SYNCED]"
             cve_str = ", ".join(f.cves[:2]) + (f" (+{len(f.cves) - 2})" if len(f.cves) > 2 else "")
             if f.kev_cves:
                 cve_str = f"[bold red][KEV:{','.join(f.kev_cves)}][/bold red] {cve_str}"
+            if f.is_new:
+                cve_str = f"[bold magenta][NEW][/bold magenta] {cve_str}"
             table.add_row(f.package, sev_txt, epss_txt, ver_txt, cve_str)
         console.print(table)
     else:
@@ -137,5 +146,12 @@ def render_plain(console: Console, report: ScanReport, limit: int = 15) -> None:
             "Integrity (-Qkk)",
             f"[red]{len(report.qkk_issues)} warnings (run pacman -Qkk)[/red]",
         )
+
+    if report.stale_libs:
+        samples = ", ".join(f"{proc}:{lib}" for proc, lib in report.stale_libs[:3])
+        more = f" (+{len(report.stale_libs) - 3})" if len(report.stale_libs) > 3 else ""
+        extras.add_row("Stale Libs", f"[yellow]{len(report.stale_libs)} deleted .so ({samples}{more})[/yellow]")
+    else:
+        extras.add_row("Stale Libs", "[green]0 stale[/green]")
 
     console.print(extras)

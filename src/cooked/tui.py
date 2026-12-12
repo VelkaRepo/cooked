@@ -117,7 +117,8 @@ def _draw_header(win: Any, report: ScanReport, width: int) -> int:
     # Line 0: Title + Verdict badge
     title = "COOKED? // ARCH SOC RADAR"
     stale_tag = " [STALE CACHE]" if report.stale_cache else ""
-    badge = f" [{report.verdict} {report.score}/100] "
+    delta_tag = f" {report.score_delta:+d}" if report.score_delta is not None else ""
+    badge = f" [{report.verdict} {report.score}/100{delta_tag}] "
     _safe_addstr(win, 0, 0, title, curses.A_BOLD | curses.color_pair(CP_CYAN))
     if stale_tag:
         _safe_addstr(win, 0, len(title), stale_tag, curses.A_BOLD | curses.color_pair(CP_YELLOW))
@@ -138,6 +139,8 @@ def _draw_header(win: Any, report: ScanReport, width: int) -> int:
     )
     if report.qkk_issues:
         meta2 += f" | Qkk: {len(report.qkk_issues)}"
+    if report.stale_libs:
+        meta2 += f" | Stale: {len(report.stale_libs)}"
     _safe_addstr(win, 2, 0, meta2, curses.A_DIM)
 
     # Line 3: Rule
@@ -187,6 +190,20 @@ def _draw_zero_findings(win: Any, report: ScanReport, top_y: int, bottom_y: int)
             f"Integrity (-Qkk): {len(report.qkk_issues)} warnings",
             curses.color_pair(CP_RED),
         )
+        y += 1
+
+    if y < bottom_y:
+        if report.stale_libs:
+            samples = ", ".join(f"{p}:{l}" for p, l in report.stale_libs[:2])
+            _safe_addstr(
+                win,
+                y,
+                2,
+                f"Stale Libs      : {len(report.stale_libs)} ({samples})",
+                curses.color_pair(CP_YELLOW),
+            )
+        else:
+            _safe_addstr(win, y, 2, "Stale Libs      : 0 stale", curses.color_pair(CP_GREEN))
 
 
 def _col_widths(width: int) -> tuple[int, int, int, int, int]:
@@ -204,10 +221,12 @@ def _format_row(f: Finding, width: int) -> str:
     pkg_w, sev_w, epss_w, stat_w, cve_w = _col_widths(width)
 
     epss_str = f"{f.epss * 100:.1f}%" if f.epss is not None else "-"
-    status_str = f.fixed if f.fixed else "unfixed"
+    status_str = f"{f.fixed} [S]" if (f.fixed and f.repo_sync) else (f.fixed if f.fixed else "unfixed")
     cve_part = ", ".join(f.cves[:2]) + (f" (+{len(f.cves) - 2})" if len(f.cves) > 2 else "")
     if f.kev_cves:
         cve_part = f"[KEV] {cve_part}"
+    if f.is_new:
+        cve_part = f"[NEW] {cve_part}"
 
     return (
         f"{_clip(f.package, pkg_w)} "
@@ -289,6 +308,13 @@ def _draw_host_pane(
         qkk_attr = curses.color_pair(CP_GREEN) if deep else curses.A_DIM
         lines.append((f"Integrity (-Qkk) : {qkk_text}", qkk_attr))
 
+    if report.stale_libs:
+        lines.append((f"Stale Libs (.so) : {len(report.stale_libs)} deleted in /proc", curses.color_pair(CP_YELLOW)))
+        for proc, lib in report.stale_libs[:4]:
+            lines.append((f"  {proc} -> {lib}", curses.color_pair(CP_YELLOW)))
+    else:
+        lines.append(("Stale Libs (.so) : 0 deleted", curses.color_pair(CP_GREEN)))
+
     for text, attr in lines:
         if y >= bottom_y:
             break
@@ -333,7 +359,9 @@ def _draw_detail_pane(win: Any, finding: Finding, top_y: int, bottom_y: int, wid
         ),
         (f"EPSS: {epss_summary}   CVEs: {breakdown}", 0),
         (
-            f"Fix : {fix_cmd}" + ("" if finding.fixed else "  (upstream unfixed)"),
+            f"Fix : {fix_cmd}"
+            + (" (repo synced)" if finding.repo_sync else ("" if finding.fixed else "  (upstream unfixed)"))
+            + (" [NEW]" if finding.is_new else ""),
             curses.color_pair(CP_GREEN) if finding.fixed else curses.color_pair(CP_YELLOW),
         ),
     ]
