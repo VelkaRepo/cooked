@@ -34,6 +34,7 @@ from cooked.engine import (
     get_qkk_issues,
     match_vulnerabilities,
     sort_findings,
+    vercmp,
 )
 from cooked.render import _format_epss, report_to_dict
 from cooked.tui import (
@@ -173,6 +174,13 @@ class TestVersionMatching(unittest.TestCase):
         findings = match_vulnerabilities(installed, arch_sec, kev_cves=set())
         self.assertEqual([f.package for f in findings], ["foo-tools", "libfoo"])
 
+    @mock.patch("cooked.engine.run_cmd", return_value="")
+    def test_vercmp_python_fallback_when_binary_missing(self, _mock_run: mock.Mock) -> None:
+        self.assertEqual(vercmp("1.0.0-1", "1.0.1-1"), -1)
+        self.assertEqual(vercmp("1:1.0-1", "2.0-1"), 1)
+        self.assertEqual(vercmp("1.0a-1", "1.0-1"), -1)
+        self.assertEqual(vercmp("1.0.0-1", "1.0.0-1"), 0)
+
 
 class TestKevEpssAndSorting(unittest.TestCase):
     def test_sort_findings_priority(self) -> None:
@@ -255,7 +263,17 @@ class TestKevEpssAndSorting(unittest.TestCase):
                     self.assertEqual(mock_get.call_count, 1)
                     self.assertEqual(refetched, {"CVE-2025-0001": (0.25, 0.80)})
 
-                # Graceful fallback when network fails
+                # Stale cache falls back to cached scores when network fails
+                old_ts2 = time.time() - 7200
+                os.utime(cache_file, (old_ts2, old_ts2))
+                with mock.patch(
+                    "cooked.engine.requests.get",
+                    side_effect=requests.ConnectionError("network down"),
+                ):
+                    stale_fallback = fetch_epss(["CVE-2025-0001"])
+                    self.assertEqual(stale_fallback, {"CVE-2025-0001": (0.25, 0.80)})
+
+                # Refresh with no usable fallback returns {}
                 with mock.patch(
                     "cooked.engine.requests.get", side_effect=RuntimeError("network down")
                 ):
@@ -318,6 +336,8 @@ class TestHostChecks(unittest.TestCase):
             ("6.12.1-zen1-1-zen", {"linux-zen": "6.12.1.zen1-1"}, False),
             ("6.12.3-2-cachyos", {"linux-cachyos": "6.12.3-2"}, False),
             ("6.12.1-2-cachyos", {"linux-cachyos": "6.12.5-1"}, True),
+            ("6.12.1-arch1-1", {"linux": "6.12.1.arch1-10"}, True),
+            ("6.6.65-1-lts", {"linux-lts": "6.6.65-10"}, True),
             (
                 "6.12.3-2-cachyos",
                 {"linux-cachyos": "6.12.3-2", "linux-cachyos-headers": "6.12.5-1"},
@@ -545,6 +565,17 @@ class TestCliAndExitCodes(unittest.TestCase):
             main(["--plain"])
         self.assertIn("[STALE CACHE]", plain_out.getvalue())
 
+        # --patchable with --fail-on kev still exits 2 for unfixed KEV
+        unfixed_kev = _make_finding(
+            package="curl", fixed=None, severity="High", kev_cves=["CVE-2025-9999"]
+        )
+        kev_report = _make_report(findings=[unfixed_kev], verdict="COOKED", score=60)
+        kev_out = io.StringIO()
+        with mock.patch("cooked.cli.run_scan", return_value=kev_report), redirect_stdout(kev_out):
+            rc = main(["--json", "--patchable", "--fail-on", "kev"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(kev_out.getvalue())["findings"], [])
+
 
 class TestExportClipboardAndHelpers(unittest.TestCase):
     def test_export_markdown_content(self) -> None:
@@ -710,7 +741,7 @@ class TestExportClipboardAndHelpers(unittest.TestCase):
             help_line = win.addstr.call_args_list[-1].args[2]
             self.assertEqual(len(help_line), 79)  # padded to width - 1
 
-            # Keybind flow: f (cycle), / + 'curl' + Enter, Esc (clear), h, Esc, C (bulk copy), r, q
+            # Keybind flow: f (cycle), / + 'curl' + Enter, Esc (clear), h, c (ignored in host), Esc, C (bulk copy), r, q
             win.getch.side_effect = [
                 ord("f"),
                 ord("/"),
@@ -721,6 +752,7 @@ class TestExportClipboardAndHelpers(unittest.TestCase):
                 10,
                 27,
                 ord("h"),
+                ord("c"),
                 27,
                 ord("C"),
                 ord("r"),
