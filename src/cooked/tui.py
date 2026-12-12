@@ -9,6 +9,8 @@ from typing import Any
 from cooked.engine import (
     Finding,
     ScanReport,
+    append_ignore_entry,
+    compute_verdict,
     copy_to_clipboard,
     export_markdown,
     run_scan,
@@ -397,7 +399,7 @@ def _draw_footer(
         elif mode == "host":
             help_bar = "h/Enter/Esc:close  r:refresh  q:quit"
         else:
-            help_bar = "j/k:nav Enter:detail f:filter /:search h:host c/C:copy e:md r:ref q:quit"
+            help_bar = "j/k:nav Enter:det f:flt /:srch h:host c/C:cpy i:ign e:md r:ref q:quit"
         _safe_addstr(win, max_y - 1, 0, help_bar.ljust(pad_w), curses.A_REVERSE)
 
 
@@ -590,6 +592,35 @@ def _tui_loop(
                 status_msg = f"{msg} ({len(pkgs)} pkg{'s' if len(pkgs) != 1 else ''})"
             else:
                 status_msg = "No patchable packages"
+        elif ch in (ord("i"), ord("I")):
+            if mode == "host":
+                continue
+            if visible:
+                target_f = visible[cursor]
+                comment = f"{target_f.package} {','.join(target_f.cves[:2])}".strip()
+                try:
+                    append_ignore_entry(target_f.avg, comment)
+                    report.findings = [f for f in report.findings if f.avg != target_f.avg]
+                    report.verdict, report.score = compute_verdict(
+                        report.findings,
+                        report.kernel_mismatch,
+                        report.exposed_ports,
+                        report.failed_units,
+                        report.qkk_issues,
+                        report.stale_libs,
+                    )
+                    new_visible = _filter_findings(report.findings, filter_mode, search_query)
+                    if new_visible:
+                        cursor = min(cursor, len(new_visible) - 1)
+                    else:
+                        cursor = 0
+                        if mode == "detail":
+                            mode = "list"
+                    status_msg = f"Ignored {target_f.avg} ({target_f.package})"
+                except OSError as exc:
+                    status_msg = f"Ignore failed: {exc}"
+            else:
+                status_msg = "No finding selected to ignore."
         elif ch in (ord("e"), ord("E")):
             try:
                 out_path = export_markdown(report)

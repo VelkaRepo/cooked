@@ -22,7 +22,7 @@ CISA_KEV_URL = (
 EPSS_API_URL = "https://api.first.org/data/v1/epss"
 CACHE_TTL_SEC = 3600
 EPSS_BATCH_SIZE = 100
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) cooked/0.2.0"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) cooked/0.3.0"
 SEVERITY_ORDER = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1, "Unknown": 0}
 
 
@@ -341,6 +341,25 @@ def filter_ignored_findings(findings: list[Finding], ignores: set[str]) -> list[
     ]
 
 
+def append_ignore_entry(
+    entry_id: str, comment: str = "", path: Path | None = None
+) -> Path:
+    """Append an AVG/CVE ID to ignore file without duplicates."""
+    target = path or get_ignore_path()
+    token = entry_id.strip()
+    if not token:
+        return target
+    existing = load_ignore_set(ignore_path=target)
+    if token.upper() in existing:
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = f"{token}  # {comment.strip()}" if comment.strip() else token
+    prefix = "\n" if target.exists() and target.read_text(encoding="utf-8", errors="ignore") and not target.read_text(encoding="utf-8", errors="ignore").endswith("\n") else ""
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(f"{prefix}{line}\n")
+    return target
+
+
 def check_kernel_sync(running: str, installed: dict[str, str]) -> tuple[dict[str, str], bool]:
     kernels = {
         k: v
@@ -525,6 +544,7 @@ def compute_verdict(
     exposed_ports: list[tuple[str, str, str]],
     failed_units: list[str],
     qkk_issues: list[str],
+    stale_libs: list[tuple[str, str]] | None = None,
 ) -> tuple[str, int]:
     score = 100
     kev_hits = sum(1 for f in findings if f.kev_cves)
@@ -532,6 +552,7 @@ def compute_verdict(
     patchable_crit_high = sum(1 for f in patchable if f.severity in ("Critical", "High"))
     patchable_high_epss = sum(1 for f in patchable if f.epss is not None and f.epss >= 0.5)
     unfixed_count = len(findings) - len(patchable)
+    stale_count = len(stale_libs or [])
 
     score -= kev_hits * 35
     score -= patchable_crit_high * 15
@@ -543,11 +564,12 @@ def compute_verdict(
     score -= len(exposed_ports) * 10
     score -= len(failed_units) * 5
     score -= len(qkk_issues) * 15
+    score -= min(10, stale_count * 2)
     score = max(0, min(100, score))
 
     if kev_hits > 0 or any(f.severity == "Critical" for f in patchable) or qkk_issues or score < 50:
         return "COOKED", score
-    if patchable or kernel_mismatch or exposed_ports or failed_units or score < 85:
+    if patchable or kernel_mismatch or exposed_ports or failed_units or stale_count or score < 85:
         return "WARM", score
     return "CHILL", score
 
@@ -628,7 +650,7 @@ def run_scan(
     qkk = get_qkk_issues() if deep else []
     stale_libs = get_stale_libs()
 
-    verdict, score = compute_verdict(findings, k_mismatch, exposed, failed, qkk)
+    verdict, score = compute_verdict(findings, k_mismatch, exposed, failed, qkk, stale_libs)
     report = ScanReport(
         hostname=platform.node(),
         running_kernel=running_k,
