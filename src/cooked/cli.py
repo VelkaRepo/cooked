@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"cooked: scan failed: {exc}", file=sys.stderr)
         return 1
 
-    if args.patchable:
+    if args.patchable and not use_tui:
         report.findings = [f for f in report.findings if f.fixed]
 
     if args.export is not None:
@@ -110,7 +110,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.as_json:
         print(json.dumps(report_to_dict(report), indent=2))
     elif use_tui:
-        report = run_tui(report, deep=args.deep)
+        report = run_tui(
+            report,
+            deep=args.deep,
+            offline=args.offline,
+            initial_filter="PATCHABLE" if args.patchable else "ALL",
+        )
     else:
         render_plain(Console(), report, limit=args.limit)
 

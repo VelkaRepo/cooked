@@ -36,7 +36,15 @@ from cooked.engine import (
     sort_findings,
 )
 from cooked.render import _format_epss, report_to_dict
-from cooked.tui import _clip, _format_row, _safe_addstr
+from cooked.tui import (
+    _clip,
+    _draw_footer,
+    _draw_host_pane,
+    _filter_findings,
+    _format_row,
+    _safe_addstr,
+    _tui_loop,
+)
 
 
 def _simple_vercmp(a: str, b: str) -> int:
@@ -629,6 +637,100 @@ class TestExportClipboardAndHelpers(unittest.TestCase):
         self.assertEqual(_format_epss(0.55).plain, "55.0%")
         d = report_to_dict(_make_report())
         self.assertEqual(d["hostname"], "archbox")
+
+    def test_filter_findings_modes_and_query(self) -> None:
+        f_kev = _make_finding(
+            package="openssl",
+            avg="AVG-1",
+            severity="Medium",
+            fixed="3.0.1-1",
+            cves=["CVE-2025-1111"],
+            kev_cves=["CVE-2025-1111"],
+        )
+        f_high_unfixed = _make_finding(
+            package="curl",
+            avg="AVG-2",
+            severity="High",
+            fixed=None,
+            cves=["CVE-2025-2222"],
+        )
+        f_low_fixed = _make_finding(
+            package="zlib",
+            avg="AVG-3",
+            severity="Low",
+            fixed="1.3.1-1",
+            cves=["CVE-2025-3333"],
+        )
+        findings = [f_kev, f_high_unfixed, f_low_fixed]
+
+        self.assertEqual(_filter_findings(findings, "ALL", ""), findings)
+        self.assertEqual(_filter_findings(findings, "PATCHABLE", ""), [f_kev, f_low_fixed])
+        self.assertEqual(_filter_findings(findings, "HIGH+", ""), [f_kev, f_high_unfixed])
+
+        self.assertEqual(_filter_findings(findings, "ALL", "OPEN"), [f_kev])
+        self.assertEqual(_filter_findings(findings, "ALL", "avg-2"), [f_high_unfixed])
+        self.assertEqual(_filter_findings(findings, "ALL", "3333"), [f_low_fixed])
+        self.assertEqual(_filter_findings(findings, "PATCHABLE", "curl"), [])
+
+    def test_tui_host_pane_footer_and_keybinds(self) -> None:
+        win = mock.Mock()
+        win.getmaxyx.return_value = (24, 80)
+
+        report = _make_report(
+            findings=[
+                _make_finding(package="openssl", fixed="3.0.1-1", severity="Critical"),
+                _make_finding(package="openssl", avg="AVG-2", fixed="3.0.1-2", severity="High"),
+                _make_finding(package="curl", avg="AVG-3", fixed=None, severity="Medium"),
+            ],
+            exposed_ports=[("tcp", "0.0.0.0:22", "sshd")],
+            failed_units=["foo.service"],
+            qkk_issues=["curl: 1 missing"],
+        )
+
+        refreshed = _make_report(findings=[])
+        refreshed.stale_cache = True
+        with (
+            mock.patch("cooked.tui.curses.color_pair", return_value=0),
+            mock.patch("cooked.tui.curses.has_colors", return_value=False),
+            mock.patch("cooked.tui.curses.curs_set"),
+            mock.patch("cooked.tui.copy_to_clipboard", return_value=(True, "Copied")) as mock_clip,
+            mock.patch("cooked.tui.run_scan", return_value=refreshed) as mock_scan,
+        ):
+            # Host pane renders exact fields without raising
+            _draw_host_pane(win, report, deep=True, top_y=4, bottom_y=22, width=80)
+            rendered = "\n".join(call.args[2] for call in win.addstr.call_args_list)
+            self.assertIn("HOST POSTURE", rendered)
+            self.assertIn("tcp 0.0.0.0:22 (sshd)", rendered)
+            self.assertIn("foo.service", rendered)
+            self.assertIn("curl: 1 missing", rendered)
+
+            # Footer fits 80 cols
+            win.addstr.reset_mock()
+            _draw_footer(win, "ok", "list", False, "", 24, 80)
+            help_line = win.addstr.call_args_list[-1].args[2]
+            self.assertEqual(len(help_line), 79)  # padded to width - 1
+
+            # Keybind flow: f (cycle), / + 'curl' + Enter, Esc (clear), h, Esc, C (bulk copy), r, q
+            win.getch.side_effect = [
+                ord("f"),
+                ord("/"),
+                ord("c"),
+                ord("u"),
+                ord("r"),
+                ord("l"),
+                10,
+                27,
+                ord("h"),
+                27,
+                ord("C"),
+                ord("r"),
+                ord("q"),
+            ]
+            out = _tui_loop(win, report, deep=False, offline=True, initial_filter="ALL")
+
+        mock_clip.assert_called_once_with("sudo pacman -Syu openssl")
+        mock_scan.assert_called_once_with(refresh=True, deep=False, offline=False)
+        self.assertEqual(out, refreshed)
 
 
 if __name__ == "__main__":

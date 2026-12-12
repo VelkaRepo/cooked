@@ -20,6 +20,31 @@ CP_YELLOW = 2
 CP_RED = 3
 CP_CYAN = 4
 
+FILTER_MODES = ("ALL", "PATCHABLE", "HIGH+")
+
+
+def _filter_findings(findings: list[Finding], mode: str, query: str) -> list[Finding]:
+    """Filter findings by mode (ALL | PATCHABLE | HIGH+) and case-insensitive query."""
+    if mode == "PATCHABLE":
+        filtered = [f for f in findings if f.fixed is not None]
+    elif mode == "HIGH+":
+        filtered = [f for f in findings if f.kev_cves or f.severity in ("Critical", "High")]
+    else:
+        filtered = list(findings)
+
+    q = query.strip().lower()
+    if not q:
+        return filtered
+
+    return [
+        f
+        for f in filtered
+        if q in f.package.lower()
+        or q in f.avg.lower()
+        or any(q in c.lower() for c in f.cves)
+        or any(q in c.lower() for c in f.kev_cves)
+    ]
+
 
 def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
     """Write text safely without ever raising curses.error on small/resized terminals."""
@@ -193,17 +218,82 @@ def _format_row(f: Finding, width: int) -> str:
     )
 
 
-def _draw_table_header(win: Any, y: int, width: int) -> None:
+def _draw_table_header(
+    win: Any,
+    y: int,
+    width: int,
+    filter_mode: str = "ALL",
+    query: str = "",
+    visible_count: int = 0,
+    total_count: int = 0,
+) -> None:
     pkg_w, sev_w, epss_w, stat_w, cve_w = _col_widths(width)
+    badge = f"[{filter_mode}]"
+    if query.strip():
+        badge += f" /{query.strip()}"
+    if total_count:
+        badge += f" ({visible_count}/{total_count})"
 
     hdr = (
         f"{_clip('Pkg', pkg_w)} "
         f"{_clip('Sev', sev_w)} "
         f"{'EPSS'.rjust(epss_w)} "
         f"{_clip('Status/Fixed', stat_w)} "
-        f"{_clip('KEV/CVEs', cve_w)}"
+        f"{_clip(f'KEV/CVEs {badge}', cve_w)}"
     )
     _safe_addstr(win, y, 0, hdr, curses.A_BOLD | curses.A_UNDERLINE)
+
+
+def _draw_host_pane(
+    win: Any, report: ScanReport, deep: bool, top_y: int, bottom_y: int, width: int
+) -> None:
+    if top_y >= bottom_y:
+        return
+    y = top_y
+    _safe_addstr(win, y, 0, "HOST POSTURE", curses.A_BOLD | curses.color_pair(CP_CYAN))
+    y += 1
+
+    sync_label = "REBOOT REQUIRED" if report.kernel_mismatch else "synced"
+    sync_attr = (
+        curses.color_pair(CP_YELLOW) | curses.A_BOLD
+        if report.kernel_mismatch
+        else curses.color_pair(CP_GREEN)
+    )
+    kernels_str = (
+        ", ".join(f"{k}={v}" for k, v in report.installed_kernels.items()) or "none detected"
+    )
+
+    lines: list[tuple[str, int]] = [
+        (f"Running Kernel   : {report.running_kernel} ({sync_label})", sync_attr),
+        (f"Installed Kernels: {kernels_str}", 0),
+    ]
+
+    if report.exposed_ports:
+        lines.append((f"Exposed Ports    : {len(report.exposed_ports)} listening", curses.color_pair(CP_YELLOW)))
+        for proto, addr, proc in report.exposed_ports:
+            lines.append((f"  {proto} {addr} ({proc})", curses.color_pair(CP_YELLOW)))
+    else:
+        lines.append(("Exposed Ports    : None (loopback only)", curses.color_pair(CP_GREEN)))
+
+    if report.failed_units:
+        lines.append((f"Failed Units     : {', '.join(report.failed_units)}", curses.color_pair(CP_RED)))
+    else:
+        lines.append(("Failed Units     : 0 failed", curses.color_pair(CP_GREEN)))
+
+    if report.qkk_issues:
+        lines.append((f"Integrity (-Qkk) : {len(report.qkk_issues)} warnings", curses.color_pair(CP_RED)))
+        for issue in report.qkk_issues:
+            lines.append((f"  {issue}", curses.color_pair(CP_RED)))
+    else:
+        qkk_text = "0 warnings" if deep else "not run (use --deep)"
+        qkk_attr = curses.color_pair(CP_GREEN) if deep else curses.A_DIM
+        lines.append((f"Integrity (-Qkk) : {qkk_text}", qkk_attr))
+
+    for text, attr in lines:
+        if y >= bottom_y:
+            break
+        _safe_addstr(win, y, 0, text, attr)
+        y += 1
 
 
 def _draw_detail_pane(win: Any, finding: Finding, top_y: int, bottom_y: int, width: int) -> None:
@@ -255,19 +345,41 @@ def _draw_detail_pane(win: Any, finding: Finding, top_y: int, bottom_y: int, wid
         y += 1
 
 
-def _draw_footer(win: Any, status_msg: str, show_detail: bool, max_y: int, width: int) -> None:
+def _draw_footer(
+    win: Any,
+    status_msg: str,
+    mode: str,
+    searching: bool,
+    search_query: str,
+    max_y: int,
+    width: int,
+) -> None:
     pad_w = max(0, width - 1)
     if max_y >= 2:
-        _safe_addstr(win, max_y - 2, 0, status_msg.ljust(pad_w), curses.color_pair(CP_CYAN))
-    if max_y >= 1:
-        esc_hint = "  [Esc] Close" if show_detail else ""
-        help_bar = (
-            f"[j/k] Nav  [Enter] Detail{esc_hint}  [c] Copy fix  [e] Export MD  [r] Refresh  [q] Quit"
+        line = f"/{search_query}_" if searching else status_msg
+        attr = (
+            curses.A_BOLD | curses.color_pair(CP_YELLOW)
+            if searching
+            else curses.color_pair(CP_CYAN)
         )
+        _safe_addstr(win, max_y - 2, 0, line.ljust(pad_w), attr)
+    if max_y >= 1:
+        if searching:
+            help_bar = "Type to filter  Enter:confirm  Backspace:del  Esc:clear"
+        elif mode == "host":
+            help_bar = "h/Enter/Esc:close  r:refresh  q:quit"
+        else:
+            help_bar = "j/k:nav Enter:detail f:filter /:search h:host c/C:copy e:md r:ref q:quit"
         _safe_addstr(win, max_y - 1, 0, help_bar.ljust(pad_w), curses.A_REVERSE)
 
 
-def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport:
+def _tui_loop(
+    stdscr: Any,
+    initial_report: ScanReport,
+    deep: bool,
+    offline: bool,
+    initial_filter: str,
+) -> ScanReport:
     try:
         curses.curs_set(0)
     except curses.error:
@@ -278,8 +390,15 @@ def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport
     report = initial_report
     cursor = 0
     scroll = 0
-    show_detail = False
-    status_msg = "Ready. Press Enter to inspect finding, c to copy fix, e to export MD."
+    mode = "list"  # "list" | "detail" | "host"
+    filter_mode = initial_filter if initial_filter in FILTER_MODES else "ALL"
+    search_query = ""
+    searching = False
+    status_msg = (
+        "Offline mode (cached feeds). Press r to refresh online."
+        if offline
+        else "Ready. Enter:detail f:filter /:search h:host c/C:copy e:md"
+    )
 
     while True:
         stdscr.erase()
@@ -295,15 +414,39 @@ def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport
 
         top_y = _draw_header(stdscr, report, max_x)
         footer_y = max_y - 2
+        visible = _filter_findings(report.findings, filter_mode, search_query)
 
-        if not report.findings:
+        if mode == "host":
+            _draw_host_pane(stdscr, report, deep, top_y, footer_y, max_x)
+        elif not report.findings:
             _draw_zero_findings(stdscr, report, top_y, footer_y)
+        elif not visible:
+            _draw_table_header(
+                stdscr, top_y, max_x, filter_mode, search_query, 0, len(report.findings)
+            )
+            _safe_addstr(
+                stdscr,
+                top_y + 2,
+                0,
+                f"No findings match [{filter_mode}]"
+                + (f" /{search_query}" if search_query else "")
+                + ". Press f to cycle filter or Esc to clear search.",
+                curses.color_pair(CP_YELLOW),
+            )
         else:
-            cursor = max(0, min(cursor, len(report.findings) - 1))
-            detail_height = 7 if (show_detail and (footer_y - top_y) >= 10) else 0
+            cursor = max(0, min(cursor, len(visible) - 1))
+            detail_height = 7 if (mode == "detail" and (footer_y - top_y) >= 10) else 0
             list_bottom = footer_y - detail_height
 
-            _draw_table_header(stdscr, top_y, max_x)
+            _draw_table_header(
+                stdscr,
+                top_y,
+                max_x,
+                filter_mode,
+                search_query,
+                len(visible),
+                len(report.findings),
+            )
             list_start = top_y + 1
             visible_rows = max(1, list_bottom - list_start)
 
@@ -311,11 +454,11 @@ def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport
                 scroll = cursor
             elif cursor >= scroll + visible_rows:
                 scroll = cursor - visible_rows + 1
-            scroll = max(0, min(scroll, max(0, len(report.findings) - visible_rows)))
+            scroll = max(0, min(scroll, max(0, len(visible) - visible_rows)))
 
-            for idx in range(scroll, min(len(report.findings), scroll + visible_rows)):
+            for idx in range(scroll, min(len(visible), scroll + visible_rows)):
                 row_y = list_start + (idx - scroll)
-                f = report.findings[idx]
+                f = visible[idx]
                 line = _format_row(f, max_x)
                 attr = _sev_attr(f.severity, bool(f.kev_cves))
                 if idx == cursor:
@@ -323,39 +466,98 @@ def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport
                 _safe_addstr(stdscr, row_y, 0, line, attr)
 
             if detail_height > 0:
-                _draw_detail_pane(stdscr, report.findings[cursor], list_bottom, footer_y, max_x)
+                _draw_detail_pane(stdscr, visible[cursor], list_bottom, footer_y, max_x)
 
-        _draw_footer(stdscr, status_msg, show_detail, max_y, max_x)
+        _draw_footer(stdscr, status_msg, mode, searching, search_query, max_y, max_x)
         stdscr.refresh()
 
         ch = stdscr.getch()
+        if searching:
+            if ch == 27:  # Esc cancels/clears search
+                search_query = ""
+                searching = False
+                cursor = 0
+                scroll = 0
+                status_msg = "Search cleared."
+            elif ch in (10, 13, curses.KEY_ENTER):
+                searching = False
+                status_msg = (
+                    f"Search '/{search_query}': {len(visible)}/{len(report.findings)} matches."
+                    if search_query
+                    else "Search cleared."
+                )
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                search_query = search_query[:-1]
+                cursor = 0
+                scroll = 0
+            elif 32 <= ch <= 126:
+                search_query += chr(ch)
+                cursor = 0
+                scroll = 0
+            continue
+
         if ch in (ord("q"), ord("Q")):
             return report
         if ch == 27:  # Esc
-            if show_detail:
-                show_detail = False
+            if mode == "host":
+                mode = "list"
+                status_msg = "Closed host posture pane."
+            elif mode == "detail":
+                mode = "list"
                 status_msg = "Closed detail pane."
+            elif search_query:
+                search_query = ""
+                cursor = 0
+                scroll = 0
+                status_msg = "Cleared search."
+        elif ch == ord("h"):
+            mode = "list" if mode == "host" else "host"
+            status_msg = "Host posture pane." if mode == "host" else "Closed host posture pane."
+        elif ch in (10, 13, curses.KEY_ENTER):
+            if mode == "host":
+                mode = "list"
+                status_msg = "Closed host posture pane."
+            elif visible:
+                mode = "list" if mode == "detail" else "detail"
+        elif ch in (ord("f"), ord("F")):
+            filter_mode = FILTER_MODES[(FILTER_MODES.index(filter_mode) + 1) % len(FILTER_MODES)]
+            cursor = 0
+            scroll = 0
+            if mode == "host":
+                mode = "list"
+            new_vis = _filter_findings(report.findings, filter_mode, search_query)
+            status_msg = f"Filter [{filter_mode}]: {len(new_vis)}/{len(report.findings)} findings."
+        elif ch == ord("/"):
+            if mode == "host":
+                mode = "list"
+            searching = True
         elif ch in (ord("j"), curses.KEY_DOWN):
-            if report.findings:
-                cursor = min(len(report.findings) - 1, cursor + 1)
+            if mode != "host" and visible:
+                cursor = min(len(visible) - 1, cursor + 1)
         elif ch in (ord("k"), curses.KEY_UP):
-            if report.findings:
+            if mode != "host" and visible:
                 cursor = max(0, cursor - 1)
         elif ch in (ord("g"), curses.KEY_HOME):
-            cursor = 0
+            if mode != "host":
+                cursor = 0
+                scroll = 0
         elif ch in (ord("G"), curses.KEY_END):
-            if report.findings:
-                cursor = len(report.findings) - 1
-        elif ch in (10, 13, curses.KEY_ENTER):
-            if report.findings:
-                show_detail = not show_detail
-        elif ch in (ord("c"), ord("C")):
-            if report.findings:
-                pkg = report.findings[cursor].package
+            if mode != "host" and visible:
+                cursor = len(visible) - 1
+        elif ch == ord("c"):
+            if visible:
+                pkg = visible[cursor].package
                 _, msg = copy_to_clipboard(f"sudo pacman -Syu {pkg}")
                 status_msg = msg
             else:
                 status_msg = "No finding selected to copy."
+        elif ch == ord("C"):
+            pkgs = list(dict.fromkeys(f.package for f in visible if f.fixed is not None))
+            if pkgs:
+                _, msg = copy_to_clipboard("sudo pacman -Syu " + " ".join(pkgs))
+                status_msg = f"{msg} ({len(pkgs)} pkg{'s' if len(pkgs) != 1 else ''})"
+            else:
+                status_msg = "No patchable packages"
         elif ch in (ord("e"), ord("E")):
             try:
                 out_path = export_markdown(report)
@@ -364,22 +566,30 @@ def _tui_loop(stdscr: Any, initial_report: ScanReport, deep: bool) -> ScanReport
                 status_msg = f"Export failed: {exc}"
         elif ch in (ord("r"), ord("R")):
             status_msg = "Refreshing feeds & rescanning..."
-            _draw_footer(stdscr, status_msg, show_detail, max_y, max_x)
+            _draw_footer(stdscr, status_msg, mode, False, search_query, max_y, max_x)
             stdscr.refresh()
             try:
-                report = run_scan(refresh=True, deep=deep)
+                report = run_scan(refresh=True, deep=deep, offline=False)
+                report.stale_cache = False
                 cursor = 0
                 scroll = 0
-                show_detail = False
+                if mode == "detail":
+                    mode = "list"
+                refreshed_vis = _filter_findings(report.findings, filter_mode, search_query)
                 status_msg = (
                     f"Refreshed: {report.verdict} ({report.score}/100), "
-                    f"{len(report.findings)} findings."
+                    f"{len(refreshed_vis)}/{len(report.findings)} shown."
                 )
             except Exception as exc:
                 status_msg = f"Refresh failed: {exc}"
 
 
-def run_tui(initial_report: ScanReport, deep: bool = False) -> ScanReport:
+def run_tui(
+    initial_report: ScanReport,
+    deep: bool = False,
+    offline: bool = False,
+    initial_filter: str = "ALL",
+) -> ScanReport:
     """Launch curses TUI and return the latest ScanReport on exit."""
     os.environ.setdefault("ESCDELAY", "25")
-    return curses.wrapper(_tui_loop, initial_report, deep)
+    return curses.wrapper(_tui_loop, initial_report, deep, offline, initial_filter)
