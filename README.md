@@ -47,6 +47,13 @@ cooked --json
 # Force fresh feed downloads and include slow pacman -Qkk check
 cooked --refresh --deep
 
+# Offline scan using cached feeds only, filtered to patchable packages
+cooked --plain --offline --patchable
+
+# Export Markdown triage report (auto-named or custom path)
+cooked --plain --export
+cooked --plain --export ./triage.md
+
 # Exit 2 on policy threshold (kev | critical | high | warm | cooked)
 cooked --plain --fail-on high
 ```
@@ -59,6 +66,9 @@ cooked --plain --fail-on high
 | `--json` | Emit raw JSON scan report to stdout |
 | `--fail-on {kev,critical,high,warm,cooked}` | Exit `2` when threshold is met (default: `cooked`) |
 | `--refresh` | Bypass 1-hour feed cache |
+| `--offline` | Use cached threat feeds only (allow stale cache) |
+| `--patchable` | Show only findings with an upstream fix |
+| `--export [PATH]` | Export Markdown triage report (optional output path) |
 | `--deep` | Include `pacman -Qkk` package file integrity check |
 | `--limit N` | Max CVE rows shown in `--plain` output (default: `15`) |
 | `--version` | Show version and exit |
@@ -71,9 +81,13 @@ Exit codes: `0` pass, `1` scan/network error, `2` verdict/policy threshold trigg
 | --- | --- |
 | `j` / `k` or `↓` / `↑` | Move selection down / up |
 | `g` / `G` | Jump to top / bottom |
+| `f` | Cycle filter (`ALL` → `PATCHABLE` → `HIGH+`) |
+| `/` | Live search by package, AVG, or CVE (`Enter` confirm, `Esc` clear) |
+| `h` | Toggle host posture pane (kernels, sockets, failed units, `-Qkk`) |
 | `Enter` | Toggle finding detail pane (AVG URL, KEV, per-CVE EPSS, fix command) |
-| `Esc` | Close detail pane |
-| `c` | Copy `sudo pacman -Syu <pkg>` to clipboard (`wl-copy`) |
+| `Esc` | Close active pane or clear search |
+| `c` | Copy `sudo pacman -Syu <pkg>` for selected finding (`wl-copy`) |
+| `C` | Copy `sudo pacman -Syu <pkgs...>` for all visible patchable findings |
 | `e` | Export Markdown SOC triage report to current directory |
 | `r` | Refresh threat feeds and rescan |
 | `q` | Quit |

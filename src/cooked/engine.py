@@ -22,7 +22,7 @@ CISA_KEV_URL = (
 EPSS_API_URL = "https://api.first.org/data/v1/epss"
 CACHE_TTL_SEC = 3600
 EPSS_BATCH_SIZE = 100
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) cooked/0.1.0"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) cooked/0.2.0"
 SEVERITY_ORDER = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1, "Unknown": 0}
 
 
